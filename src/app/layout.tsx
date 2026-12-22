@@ -15,12 +15,13 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "App",
-  description: "Built with App Weaver.",
+  title: "Othello — Classic Strategy Board Game",
+  description:
+    "Play fast, tactile Othello against smart AI tiers, tackle the daily seeded board, and climb the global leaderboard.",
 };
 
 export const viewport: Viewport = {
-  themeColor: "#4F46E5",
+  themeColor: "#065F46",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
@@ -29,7 +30,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       lang="en"
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
     >
-      <body className="flex min-h-full flex-col">
+      <body className="flex min-h-full flex-col bg-[#0a1410] text-[#f4f7f5]">
         {children}
         <UpdateNotice />
         <Analytics />

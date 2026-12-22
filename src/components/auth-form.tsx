@@ -82,7 +82,7 @@ export function AuthForm({ configured, initialMode = "sign-in", redirectTo = "/"
   }
 
   return (
-    <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+    <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 text-slate-900 shadow-lg">
       <h1 className="mb-4 text-lg font-semibold">{mode === "sign-in" ? "Sign in" : "Create an account"}</h1>
       <button
         type="button"

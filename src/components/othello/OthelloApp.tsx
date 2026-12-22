@@ -1,0 +1,1054 @@
+"use client";
+
+import Link from "next/link";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { SignOutButton } from "@/components/sign-out-button";
+import { createHubBridge } from "@/lib/hub-bridge";
+import {
+  formatReadableDate,
+  getLocalDateKey,
+  msUntilLocalMidnight,
+} from "@/lib/othello/date";
+import {
+  BLACK,
+  CORNERS,
+  WHITE,
+  X_SQUARES,
+  applyMove,
+  calculateMatchScore,
+  chooseAiMove,
+  coordLabel,
+  countCorners,
+  countDiscs,
+  createInitialBoard,
+  diagnoseMatch,
+  generateDailyBoard,
+  getLegalMoves,
+  hashStringToSeed,
+  type Board,
+  type Difficulty,
+  type Disc,
+  type GameMode,
+  type MoveRecord,
+} from "@/lib/othello/engine";
+import {
+  BOARD_THEMES,
+  buildShareText,
+  getClosestNextMilestone,
+  getDefaultMeta,
+  isThemeUnlocked,
+  loadGuestIdentity,
+  loadMetaProgress,
+  recordMatchIntoMeta,
+  saveGuestIdentity,
+  saveMetaProgress,
+  type BoardThemeId,
+  type GuestIdentity,
+  type MetaProgress,
+  type MilestoneStatus,
+} from "@/lib/othello/meta";
+import {
+  playEndSound,
+  playFlipCascade,
+  playPassSound,
+  playPlaceSound,
+  triggerHaptic,
+} from "@/lib/othello/sound";
+import { EndMatchModal } from "./EndMatchModal";
+import { LeaderboardDrawer } from "./LeaderboardDrawer";
+import { OthelloBoard, type BurstEvent } from "./OthelloBoard";
+import { ThemesModal } from "./ThemesModal";
+
+interface ProfileState {
+  loaded: boolean;
+  signedIn: boolean;
+  authConfigured: boolean;
+  displayName: string;
+}
+
+interface Snapshot {
+  board: Board;
+  turn: Disc;
+  history: MoveRecord[];
+  lastMoveIndex: number | null;
+}
+
+export function OthelloApp() {
+  const [dateKey, setDateKey] = useState<string>(() => getLocalDateKey());
+  const [mode, setMode] = useState<GameMode>("classic");
+  const [difficulty, setDifficulty] = useState<Difficulty>("tactician");
+
+  const [board, setBoard] = useState<Board>(() => createInitialBoard());
+  const [turn, setTurn] = useState<Disc>(BLACK);
+  const [history, setHistory] = useState<MoveRecord[]>([]);
+  const [undoStack, setUndoStack] = useState<Snapshot[]>([]);
+  const [lastMoveIndex, setLastMoveIndex] = useState<number | null>(null);
+  const [flippedIndices, setFlippedIndices] = useState<number[]>([]);
+  const [moveSeq, setMoveSeq] = useState(0);
+  const [hintIndex, setHintIndex] = useState<number | null>(null);
+  const [shakeLevel, setShakeLevel] = useState<"none" | "sm" | "lg">("none");
+  const [burstEvent, setBurstEvent] = useState<BurstEvent | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const [gameOver, setGameOver] = useState(false);
+  const [showEndModal, setShowEndModal] = useState(false);
+  const [matchStartMs, setMatchStartMs] = useState<number>(() => Date.now());
+  const [matchDurationSec, setMatchDurationSec] = useState(1);
+  const [matchKey, setMatchKey] = useState<string>(() => `m-${Date.now()}`);
+
+  const [meta, setMeta] = useState<MetaProgress>(() => getDefaultMeta());
+  const [nextMilestone, setNextMilestone] = useState<{
+    milestone: MilestoneStatus;
+    justUnlocked: boolean;
+  } | null>(null);
+
+  const [guest, setGuest] = useState<GuestIdentity>({ anonId: "guest-init", displayName: "" });
+  const [profile, setProfile] = useState<ProfileState>({
+    loaded: false,
+    signedIn: false,
+    authConfigured: false,
+    displayName: "",
+  });
+
+  const [scoreSubmitted, setScoreSubmitted] = useState(false);
+  const [submittingScore, setSubmittingScore] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  const [leaderboardOpen, setLeaderboardOpen] = useState(false);
+  const [themesOpen, setThemesOpen] = useState(false);
+
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const aiTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const bridgeRef = useRef<ReturnType<typeof createHubBridge> | null>(null);
+  const streakRef = useRef(0);
+
+  const showToast = useCallback((msg: string, duration = 2000) => {
+    setToast(msg);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(null), duration);
+  }, []);
+
+  // Hydrate client-side meta, guest identity, Hub bridge, and profile
+  useEffect(() => {
+    const bridge = createHubBridge();
+    bridgeRef.current = bridge;
+
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (!active) return;
+      setMeta(loadMetaProgress());
+      setGuest(loadGuestIdentity());
+    });
+    void fetch("/api/profile", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          data: {
+            signedIn?: boolean;
+            authConfigured?: boolean;
+            user?: { displayName?: string } | null;
+          } | null,
+        ) => {
+          if (!active || !data) return;
+          setProfile({
+            loaded: true,
+            signedIn: Boolean(data.signedIn),
+            authConfigured: Boolean(data.authConfigured),
+            displayName: data.user?.displayName || "",
+          });
+        },
+      )
+      .catch(() => {
+        if (active) setProfile((p) => ({ ...p, loaded: true }));
+      });
+
+    return () => {
+      active = false;
+      bridge.destroy();
+      bridgeRef.current = null;
+      if (aiTimerRef.current) clearTimeout(aiTimerRef.current);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  // Start a new match cleanly (<100ms instant reset)
+  const startMatch = useCallback(
+    (nextMode: GameMode, nextDiff: Difficulty, activeDateKey: string) => {
+      if (aiTimerRef.current) {
+        clearTimeout(aiTimerRef.current);
+        aiTimerRef.current = null;
+      }
+      const nextBoard =
+        nextMode === "daily" ? generateDailyBoard(activeDateKey).board : createInitialBoard();
+
+      setMode(nextMode);
+      setDifficulty(nextDiff);
+      setBoard(nextBoard);
+      setTurn(BLACK);
+      setHistory([]);
+      setUndoStack([]);
+      setLastMoveIndex(null);
+      setFlippedIndices([]);
+      setHintIndex(null);
+      setShakeLevel("none");
+      setGameOver(false);
+      setShowEndModal(false);
+      setScoreSubmitted(false);
+      setSubmitError(null);
+      setNextMilestone(null);
+      setMatchStartMs(Date.now());
+      setMatchKey(`m-${Date.now().toString(36)}`);
+      streakRef.current = 0;
+      setMoveSeq((s) => s + 1);
+    },
+    [],
+  );
+
+  // Local-midnight rollover detection (load, tab focus, visibilitychange, scheduled timer)
+  useEffect(() => {
+    const checkDateRollover = () => {
+      const latest = getLocalDateKey();
+      setDateKey((prev) => {
+        if (prev !== latest) {
+          if (mode === "daily") {
+            startMatch("daily", "tactician", latest);
+            showToast(`New Daily Board for ${formatReadableDate(latest)}!`, 2800);
+          }
+          return latest;
+        }
+        return prev;
+      });
+    };
+
+    checkDateRollover();
+    const timer = setTimeout(checkDateRollover, msUntilLocalMidnight());
+
+    const onFocus = () => checkDateRollover();
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") checkDateRollover();
+    };
+
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [dateKey, mode, startMatch, showToast]);
+
+  const activeTheme = useMemo(
+    () => BOARD_THEMES.find((t) => t.id === meta.selectedTheme) ?? BOARD_THEMES[0],
+    [meta.selectedTheme],
+  );
+
+  const counts = useMemo(() => countDiscs(board), [board]);
+  const blackCorners = useMemo(() => countCorners(board, BLACK), [board]);
+  const whiteCorners = useMemo(() => countCorners(board, WHITE), [board]);
+  const legalMoves = useMemo(
+    () => (gameOver ? [] : getLegalMoves(board, turn)),
+    [board, turn, gameOver],
+  );
+
+  const maxPlayerFlip = useMemo(() => {
+    let max = 0;
+    for (const m of history) {
+      if (m.player === BLACK && m.flips.length > max) max = m.flips.length;
+    }
+    return max;
+  }, [history]);
+
+  const matchScore = useMemo(
+    () =>
+      calculateMatchScore({
+        playerDiscs: counts.black,
+        aiDiscs: counts.white,
+        corners: blackCorners,
+        maxFlip: maxPlayerFlip,
+        difficulty: mode === "daily" ? "tactician" : difficulty,
+        mode,
+      }),
+    [counts.black, counts.white, blackCorners, maxPlayerFlip, difficulty, mode],
+  );
+
+  const diagnosis = useMemo(() => diagnoseMatch(board, history, BLACK), [board, history]);
+
+  const activeDisplayName = profile.signedIn ? profile.displayName : guest.displayName;
+
+  const submitScoreToServer = useCallback(
+    async (params: {
+      nameOverride?: string;
+      finalBoard: Board;
+      finalHistory: MoveRecord[];
+      finalDurationSec: number;
+      activeMode: GameMode;
+      activeDiff: Difficulty;
+      activeDate: string;
+    }) => {
+      if (params.activeMode === "local2p") return;
+      const finalCounts = countDiscs(params.finalBoard);
+      const finalCorners = countCorners(params.finalBoard, BLACK);
+      let finalMaxFlip = 0;
+      for (const m of params.finalHistory) {
+        if (m.player === BLACK && m.flips.length > finalMaxFlip) finalMaxFlip = m.flips.length;
+      }
+      const finalScore = calculateMatchScore({
+        playerDiscs: finalCounts.black,
+        aiDiscs: finalCounts.white,
+        corners: finalCorners,
+        maxFlip: finalMaxFlip,
+        difficulty: params.activeMode === "daily" ? "tactician" : params.activeDiff,
+        mode: params.activeMode,
+      });
+
+      const resolvedName = (params.nameOverride ?? activeDisplayName).trim();
+      if (!profile.signedIn && !resolvedName) return;
+
+      setSubmittingScore(true);
+      setSubmitError(null);
+      try {
+        const res = await fetch("/api/leaderboard", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: params.activeMode === "daily" ? "daily" : "classic",
+            dateKey: params.activeDate,
+            guestId: profile.signedIn ? undefined : guest.anonId,
+            displayName: resolvedName || undefined,
+            score: finalScore,
+            playerDiscs: finalCounts.black,
+            aiDiscs: finalCounts.white,
+            difficulty: params.activeMode === "daily" ? "tactician" : params.activeDiff,
+            corners: finalCorners,
+            maxFlip: finalMaxFlip,
+            moves: Math.max(1, params.finalHistory.length),
+            durationSec: params.finalDurationSec,
+          }),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          error?: string;
+        } | null;
+        if (res.ok && data?.ok) {
+          setScoreSubmitted(true);
+        } else if (res.status !== 503) {
+          setSubmitError(data?.error || "Could not post score.");
+        }
+      } catch {
+        setSubmitError("Could not reach leaderboard.");
+      } finally {
+        setSubmittingScore(false);
+      }
+    },
+    [activeDisplayName, guest.anonId, profile.signedIn],
+  );
+
+  // Finalize game when neither player has a legal move
+  const finalizeGame = useCallback(
+    (finalBoard: Board, finalHistory: MoveRecord[]) => {
+      const durationSec = Math.max(1, Math.round((Date.now() - matchStartMs) / 1000));
+      setMatchDurationSec(durationSec);
+      setGameOver(true);
+
+      const finalCounts = countDiscs(finalBoard);
+      const won = finalCounts.black > finalCounts.white;
+      const draw = finalCounts.black === finalCounts.white;
+      const finalCorners = countCorners(finalBoard, BLACK);
+      let finalMaxFlip = 0;
+      for (const m of finalHistory) {
+        if (m.player === BLACK && m.flips.length > finalMaxFlip) finalMaxFlip = m.flips.length;
+      }
+
+      playEndSound(meta.muted, won ? "win" : draw ? "draw" : "loss");
+      triggerHaptic(won ? [20, 40, 20, 40, 35] : [30, 30]);
+
+      if (mode !== "local2p") {
+        const finalScore = calculateMatchScore({
+          playerDiscs: finalCounts.black,
+          aiDiscs: finalCounts.white,
+          corners: finalCorners,
+          maxFlip: finalMaxFlip,
+          difficulty: mode === "daily" ? "tactician" : difficulty,
+          mode,
+        });
+
+        setMeta((prev) => {
+          const updated = recordMatchIntoMeta(prev, {
+            won,
+            difficulty: mode === "daily" ? "tactician" : difficulty,
+            isDaily: mode === "daily",
+            dateKey,
+            corners: finalCorners,
+            maxFlip: finalMaxFlip,
+            score: finalScore,
+          });
+          saveMetaProgress(updated);
+          setNextMilestone(getClosestNextMilestone(prev, updated));
+          return updated;
+        });
+
+        if (mode === "daily") {
+          void bridgeRef.current?.reportProgress({
+            date: dateKey,
+            status: "solved",
+            summaryNote: `${finalCounts.black}–${finalCounts.white} • Score ${finalScore}`,
+            metrics: {
+              score: finalScore,
+              moves: finalHistory.length,
+              solveSeconds: durationSec,
+              medal: won ? (finalCorners >= 3 ? "gold" : "silver") : "bronze",
+            },
+            updatedAt: new Date().toISOString(),
+          });
+        }
+
+        void bridgeRef.current?.notifyBreakPoint("game_over");
+
+        if (profile.signedIn || guest.displayName.trim()) {
+          void submitScoreToServer({
+            finalBoard,
+            finalHistory,
+            finalDurationSec: durationSec,
+            activeMode: mode,
+            activeDiff: difficulty,
+            activeDate: dateKey,
+          });
+        }
+      }
+
+      setTimeout(() => setShowEndModal(true), 320);
+    },
+    [
+      dateKey,
+      difficulty,
+      guest.displayName,
+      matchStartMs,
+      meta.muted,
+      mode,
+      profile.signedIn,
+      submitScoreToServer,
+    ],
+  );
+
+  const commitMove = useCallback(
+    (index: number, player: Disc, currentBoard: Board, currentHistory: MoveRecord[]) => {
+      const applied = applyMove(currentBoard, index, player);
+      if (!applied) return;
+
+      const { board: nextBoard, flips } = applied;
+      const nextCounts = countDiscs(nextBoard);
+      const isCorner = (CORNERS as readonly number[]).includes(index);
+      const isXSquare = (X_SQUARES as readonly number[]).includes(index);
+
+      const record: MoveRecord = {
+        moveNumber: currentHistory.length + 1,
+        player,
+        index,
+        flips,
+        blackCount: nextCounts.black,
+        whiteCount: nextCounts.white,
+        wasCorner: isCorner,
+        wasXSquare: isXSquare,
+      };
+      const nextHistory = [...currentHistory, record];
+
+      // Tactile feedback: sound, haptics, particles, shake
+      if (player === BLACK) {
+        streakRef.current = flips.length >= 3 || isCorner ? streakRef.current + 1 : 0;
+      }
+      playPlaceSound(meta.muted, isCorner);
+      playFlipCascade(meta.muted, flips.length, player === BLACK ? streakRef.current : 0);
+      if (isCorner) {
+        triggerHaptic([16, 28, 22]);
+        setShakeLevel("lg");
+        showToast(player === BLACK ? "Corner Seized! +45" : "Opponent took a corner", 1500);
+      } else if (flips.length >= 4) {
+        triggerHaptic([12, 20, 14]);
+        setShakeLevel("sm");
+        if (player === BLACK) showToast(`+${flips.length} Chain Flip!`, 1200);
+      } else {
+        triggerHaptic(10);
+        setShakeLevel("none");
+      }
+
+      setBurstEvent({
+        id: Date.now() + Math.random(),
+        originIndex: index,
+        flippedIndices: flips,
+        isCorner,
+        player,
+      });
+
+      setBoard(nextBoard);
+      setHistory(nextHistory);
+      setLastMoveIndex(index);
+      setFlippedIndices(flips);
+      setHintIndex(null);
+      setMoveSeq((s) => s + 1);
+
+      const opponent: Disc = player === BLACK ? WHITE : BLACK;
+      const oppMoves = getLegalMoves(nextBoard, opponent);
+      if (oppMoves.length > 0) {
+        setTurn(opponent);
+        return;
+      }
+
+      // Opponent has no moves — check if current player can continue
+      const selfMoves = getLegalMoves(nextBoard, player);
+      if (selfMoves.length > 0) {
+        const passRecord: MoveRecord = {
+          moveNumber: nextHistory.length + 1,
+          player: opponent,
+          index: -1,
+          flips: [],
+          blackCount: nextCounts.black,
+          whiteCount: nextCounts.white,
+          wasCorner: false,
+          wasXSquare: false,
+        };
+        setHistory([...nextHistory, passRecord]);
+        playPassSound(meta.muted);
+        showToast(
+          opponent === WHITE
+            ? mode === "local2p"
+              ? "White has no moves — Black goes again!"
+              : "AI passed — your turn again!"
+            : "No legal moves — turn passed",
+          1900,
+        );
+        setTurn(player);
+        return;
+      }
+
+      // Neither player can move — match over
+      finalizeGame(nextBoard, nextHistory);
+    },
+    [finalizeGame, meta.muted, mode, showToast],
+  );
+
+  const aiThinking = !gameOver && mode !== "local2p" && turn === WHITE;
+
+  // Trigger AI move when it's White's turn in Classic / Daily mode
+  useEffect(() => {
+    if (!aiThinking) return;
+
+    const effectiveDifficulty: Difficulty = mode === "daily" ? "tactician" : difficulty;
+    const delayMs = effectiveDifficulty === "grandmaster" ? 360 : 300;
+
+    aiTimerRef.current = setTimeout(() => {
+      const seed =
+        mode === "daily"
+          ? hashStringToSeed(`${dateKey}:ply:${history.length}`)
+          : undefined;
+      const move = chooseAiMove(board, WHITE, effectiveDifficulty, seed);
+      if (move) {
+        commitMove(move.index, WHITE, board, history);
+      }
+    }, delayMs);
+
+    return () => {
+      if (aiTimerRef.current) {
+        clearTimeout(aiTimerRef.current);
+        aiTimerRef.current = null;
+      }
+    };
+  }, [aiThinking, board, commitMove, dateKey, difficulty, history, mode]);
+
+  const handleCellSelect = useCallback(
+    (index: number) => {
+      if (gameOver || aiThinking) return;
+      if (mode !== "local2p" && turn !== BLACK) return;
+
+      // Save undo snapshot before human move
+      setUndoStack((prev) => [
+        ...prev.slice(-15),
+        { board: board.slice(), turn, history: history.slice(), lastMoveIndex },
+      ]);
+      commitMove(index, turn, board, history);
+    },
+    [aiThinking, board, commitMove, gameOver, history, lastMoveIndex, mode, turn],
+  );
+
+  const handleUndo = useCallback(() => {
+    if (undoStack.length === 0 || aiThinking) return;
+    const prev = undoStack[undoStack.length - 1];
+    setUndoStack((s) => s.slice(0, -1));
+    setBoard(prev.board);
+    setTurn(prev.turn);
+    setHistory(prev.history);
+    setLastMoveIndex(prev.lastMoveIndex);
+    setFlippedIndices([]);
+    setHintIndex(null);
+    setGameOver(false);
+    setShowEndModal(false);
+    setMoveSeq((s) => s + 1);
+    triggerHaptic(8);
+  }, [aiThinking, undoStack]);
+
+  const handleHint = useCallback(() => {
+    if (gameOver || aiThinking || legalMoves.length === 0) return;
+    const best = chooseAiMove(board, turn, "tactician");
+    if (best) {
+      setHintIndex(best.index);
+      const isCorner = (CORNERS as readonly number[]).includes(best.index);
+      showToast(
+        isCorner
+          ? `Tip: Seize corner ${coordLabel(best.index)}!`
+          : `Best line: ${coordLabel(best.index)} (+${best.flips.length})`,
+        1800,
+      );
+      triggerHaptic(8);
+    }
+  }, [aiThinking, board, gameOver, legalMoves.length, showToast, turn]);
+
+  const handleToggleMute = useCallback(() => {
+    setMeta((prev) => {
+      const next = { ...prev, muted: !prev.muted };
+      saveMetaProgress(next);
+      return next;
+    });
+  }, []);
+
+  const handleSelectTheme = useCallback((themeId: BoardThemeId) => {
+    setMeta((prev) => {
+      if (!isThemeUnlocked(themeId, prev)) return prev;
+      const next = { ...prev, selectedTheme: themeId };
+      saveMetaProgress(next);
+      return next;
+    });
+  }, []);
+
+  const handleUpdateDisplayName = useCallback(
+    async (newName: string): Promise<string | null> => {
+      const trimmed = newName.trim();
+      if (!trimmed || trimmed.length > 24) {
+        return "Display name must be 1–24 characters.";
+      }
+
+      if (profile.signedIn) {
+        try {
+          const res = await fetch("/api/profile", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ displayName: trimmed }),
+          });
+          const data = (await res.json().catch(() => null)) as {
+            ok?: boolean;
+            displayName?: string;
+            error?: string;
+          } | null;
+          if (!res.ok || !data?.ok) {
+            return data?.error || "Could not update display name.";
+          }
+          setProfile((p) => ({ ...p, displayName: data.displayName || trimmed }));
+          return null;
+        } catch {
+          return "Network error updating display name.";
+        }
+      } else {
+        const updatedGuest: GuestIdentity = { ...guest, displayName: trimmed };
+        setGuest(updatedGuest);
+        saveGuestIdentity(updatedGuest);
+        try {
+          await fetch("/api/leaderboard", {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ guestId: updatedGuest.anonId, displayName: trimmed }),
+          });
+        } catch {
+          // Local save already succeeded
+        }
+        return null;
+      }
+    },
+    [guest, profile.signedIn],
+  );
+
+  const handleSubmitGuestScore = useCallback(
+    async (name: string) => {
+      const updatedGuest: GuestIdentity = { ...guest, displayName: name };
+      setGuest(updatedGuest);
+      saveGuestIdentity(updatedGuest);
+      await submitScoreToServer({
+        nameOverride: name,
+        finalBoard: board,
+        finalHistory: history,
+        finalDurationSec: matchDurationSec,
+        activeMode: mode,
+        activeDiff: difficulty,
+        activeDate: dateKey,
+      });
+    },
+    [board, dateKey, difficulty, guest, history, matchDurationSec, mode, submitScoreToServer],
+  );
+
+  const canInteract = !gameOver && !aiThinking && (mode === "local2p" || turn === BLACK);
+  const totalDiscs = counts.black + counts.white;
+  const blackPct = totalDiscs > 0 ? (counts.black / totalDiscs) * 100 : 50;
+
+  const shareText = useMemo(
+    () =>
+      buildShareText({
+        isDaily: mode === "daily",
+        dateKey,
+        board,
+        playerDiscs: counts.black,
+        aiDiscs: counts.white,
+        score: matchScore,
+        corners: blackCorners,
+      }),
+    [blackCorners, board, counts.black, counts.white, dateKey, matchScore, mode],
+  );
+
+  const coachSummary = useMemo(() => {
+    const recentMoves = history
+      .slice(-10)
+      .map((m) => `${m.player === BLACK ? "B" : "W"}:${coordLabel(m.index)}(+${m.flips.length})`)
+      .join(", ");
+    return `Othello match (${mode}, vs ${difficulty}). Final score: Black(Player) ${counts.black} vs White(AI) ${counts.white}. Player corners: ${blackCorners}/4, AI corners: ${whiteCorners}/4. Biggest player flip: ${maxPlayerFlip}. Diagnosis: ${diagnosis.headline}. Last moves: ${recentMoves}`;
+  }, [
+    blackCorners,
+    counts.black,
+    counts.white,
+    diagnosis.headline,
+    difficulty,
+    history,
+    maxPlayerFlip,
+    mode,
+    whiteCorners,
+  ]);
+
+  return (
+    <main className="relative flex min-h-dvh w-full flex-col items-center justify-between bg-[radial-gradient(ellipse_at_top,_#122b21_0%,_#0a1410_62%)] px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-[max(0.75rem,env(safe-area-inset-top))] text-[#f4f7f5]">
+      {/* Top Compact HUD */}
+      <header className="flex w-full max-w-[440px] items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span
+            aria-hidden="true"
+            className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-800/90 shadow ring-1 ring-emerald-400/30"
+          >
+            <span className="h-4 w-4 rounded-full bg-gradient-to-r from-slate-950 from-50% to-stone-100 to-50% ring-1 ring-amber-300/60" />
+          </span>
+          <div>
+            <h1 className="text-base font-bold leading-none tracking-tight text-white">
+              Othello
+            </h1>
+            <p className="mt-0.5 text-[11px] text-emerald-200/70">
+              {mode === "daily"
+                ? `Daily • ${formatReadableDate(dateKey)}`
+                : mode === "local2p"
+                  ? "Pass & Play"
+                  : `vs ${difficulty.charAt(0).toUpperCase() + difficulty.slice(1)}`}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setThemesOpen(true)}
+            aria-label="Boards and mastery"
+            title="Boards & Mastery"
+            className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-sm transition hover:bg-white/10 active:scale-95"
+          >
+            ◆
+          </button>
+          <button
+            type="button"
+            onClick={() => setLeaderboardOpen(true)}
+            aria-label="Open leaderboard"
+            title="Leaderboard"
+            className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-sm transition hover:bg-white/10 active:scale-95"
+          >
+            🏆
+          </button>
+          <button
+            type="button"
+            onClick={handleToggleMute}
+            aria-label={meta.muted ? "Unmute sound" : "Mute sound"}
+            title={meta.muted ? "Unmute sound" : "Mute sound"}
+            className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-sm transition hover:bg-white/10 active:scale-95"
+          >
+            {meta.muted ? "🔇" : "🔊"}
+          </button>
+          {profile.signedIn ? (
+            <SignOutButton className="flex h-11 items-center rounded-xl border border-white/10 bg-white/5 px-2.5 text-xs font-medium text-emerald-100 transition hover:bg-white/10 active:scale-95" />
+          ) : profile.authConfigured ? (
+            <Link
+              href="/auth"
+              className="flex h-11 items-center rounded-xl border border-emerald-400/30 bg-emerald-900/50 px-3 text-xs font-semibold text-emerald-200 transition hover:bg-emerald-800/60 active:scale-95"
+            >
+              Sign in
+            </Link>
+          ) : null}
+        </div>
+      </header>
+
+      {/* Score & Turn Tug-of-War Bar */}
+      <section
+        aria-label="Match scoreboard"
+        className="mt-2 w-full max-w-[440px] rounded-2xl border border-white/10 bg-black/30 px-3.5 py-2.5 backdrop-blur-sm"
+      >
+        <div className="flex items-center justify-between gap-3">
+          {/* Black (Player / P1) */}
+          <div
+            className={`flex items-center gap-2 rounded-xl px-2 py-1 transition ${
+              !gameOver && turn === BLACK
+                ? "bg-emerald-500/15 ring-1 ring-emerald-400/50"
+                : "opacity-75"
+            }`}
+          >
+            <span className="h-5 w-5 rounded-full border border-slate-500 bg-gradient-to-br from-slate-700 to-black shadow" />
+            <div>
+              <div className="flex items-baseline gap-1.5">
+                <span className="font-mono text-lg font-bold leading-none text-white">
+                  {counts.black}
+                </span>
+                <span className="text-[11px] font-medium text-emerald-200/80">
+                  {mode === "local2p" ? "Black" : "You"}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Center Status Pill */}
+          <div className="flex flex-col items-center">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-300/90">
+              {gameOver
+                ? counts.black > counts.white
+                  ? mode === "local2p"
+                    ? "Black Wins"
+                    : "Victory"
+                  : counts.black === counts.white
+                    ? "Draw"
+                    : mode === "local2p"
+                      ? "White Wins"
+                      : "Defeat"
+                : aiThinking
+                  ? "AI thinking…"
+                  : turn === BLACK
+                    ? mode === "local2p"
+                      ? "Black's turn"
+                      : "Your turn"
+                    : "White's turn"}
+            </span>
+            {/* 4 Corner Control Pips */}
+            <div className="mt-1 flex items-center gap-1" title="Corner control">
+              {CORNERS.map((idx) => (
+                <span
+                  key={idx}
+                  className={`h-2 w-2 rotate-45 rounded-[1px] border transition-colors ${
+                    board[idx] === BLACK
+                      ? "border-emerald-300 bg-slate-950"
+                      : board[idx] === WHITE
+                        ? "border-amber-300 bg-white"
+                        : "border-white/25 bg-transparent"
+                  }`}
+                />
+              ))}
+            </div>
+          </div>
+
+          {/* White (AI / P2) */}
+          <div
+            className={`flex items-center gap-2 rounded-xl px-2 py-1 transition ${
+              !gameOver && turn === WHITE
+                ? "bg-amber-400/15 ring-1 ring-amber-300/50"
+                : "opacity-75"
+            }`}
+          >
+            <div className="text-right">
+              <div className="flex items-baseline gap-1.5">
+                <span className="text-[11px] font-medium text-emerald-200/80">
+                  {mode === "local2p" ? "White" : "AI"}
+                </span>
+                <span className="font-mono text-lg font-bold leading-none text-white">
+                  {counts.white}
+                </span>
+              </div>
+            </div>
+            <span className="h-5 w-5 rounded-full border border-white bg-gradient-to-br from-white to-stone-300 shadow" />
+          </div>
+        </div>
+
+        {/* Tug-of-war ratio bar */}
+        <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-stone-200/80">
+          <div
+            style={{ width: `${blackPct}%` }}
+            className="h-full bg-gradient-to-r from-slate-900 to-emerald-500 transition-all duration-300 ease-out"
+          />
+        </div>
+      </section>
+
+      {/* Centerpiece 8x8 Board + Floating Toast */}
+      <div className="relative my-2 flex w-full flex-1 items-center justify-center">
+        {toast && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="animate-toast-pop pointer-events-none absolute -top-1 left-1/2 z-30 whitespace-nowrap rounded-full border border-amber-300/35 bg-[#0e1f18]/95 px-3.5 py-1 text-xs font-semibold text-amber-200 shadow-lg backdrop-blur"
+          >
+            {toast}
+          </div>
+        )}
+
+        <OthelloBoard
+          board={board}
+          legalMoves={legalMoves}
+          turn={turn}
+          canInteract={canInteract}
+          lastMoveIndex={lastMoveIndex}
+          flippedIndices={flippedIndices}
+          moveSeq={moveSeq}
+          hintIndex={hintIndex}
+          highlightIndex={gameOver ? diagnosis.highlightIndex : null}
+          theme={activeTheme}
+          shakeLevel={shakeLevel}
+          burstEvent={burstEvent}
+          onSelectCell={handleCellSelect}
+        />
+      </div>
+
+      {/* Bottom Thumb-Zone Controls (>=44px touch targets) */}
+      <footer className="w-full max-w-[440px] space-y-2 pt-1">
+        {/* Mode & Difficulty Row */}
+        <div className="flex items-center gap-1.5">
+          <div className="grid flex-1 grid-cols-3 gap-1 rounded-2xl border border-white/10 bg-black/35 p-1">
+            {(
+              [
+                { id: "classic", label: "Classic" },
+                { id: "daily", label: "Daily" },
+                { id: "local2p", label: "2P Local" },
+              ] as const
+            ).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => startMatch(item.id, difficulty, dateKey)}
+                className={`min-h-[44px] rounded-xl text-xs font-semibold transition active:scale-[0.97] ${
+                  mode === item.id
+                    ? "bg-emerald-500 text-slate-950 shadow"
+                    : "text-emerald-100/75 hover:bg-white/5 hover:text-white"
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+
+          {mode === "classic" && (
+            <button
+              type="button"
+              onClick={() => {
+                const order: Difficulty[] = ["casual", "tactician", "grandmaster"];
+                const next = order[(order.indexOf(difficulty) + 1) % order.length];
+                startMatch("classic", next, dateKey);
+                showToast(`AI: ${next.charAt(0).toUpperCase() + next.slice(1)}`, 1200);
+              }}
+              aria-label="Cycle AI difficulty"
+              className="min-h-[48px] shrink-0 rounded-2xl border border-amber-300/25 bg-amber-400/10 px-3 text-xs font-semibold text-amber-200 transition hover:bg-amber-400/20 active:scale-[0.97]"
+            >
+              {difficulty === "casual"
+                ? "Casual"
+                : difficulty === "tactician"
+                  ? "Tactician"
+                  : "Master"}
+            </button>
+          )}
+        </div>
+
+        {/* Tactical Action Row */}
+        <div className="grid grid-cols-3 gap-2">
+          <button
+            type="button"
+            onClick={handleUndo}
+            disabled={undoStack.length === 0 || aiThinking}
+            className="min-h-[46px] rounded-2xl border border-white/10 bg-white/5 text-xs font-semibold text-white transition hover:bg-white/10 active:scale-[0.97] disabled:opacity-35"
+          >
+            Undo
+          </button>
+          <button
+            type="button"
+            onClick={handleHint}
+            disabled={!canInteract || legalMoves.length === 0}
+            className="min-h-[46px] rounded-2xl border border-white/10 bg-white/5 text-xs font-semibold text-emerald-200 transition hover:bg-white/10 active:scale-[0.97] disabled:opacity-35"
+          >
+            Hint
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              gameOver
+                ? setShowEndModal(true)
+                : startMatch(mode, difficulty, dateKey)
+            }
+            className="min-h-[46px] rounded-2xl border border-emerald-400/30 bg-emerald-600/25 text-xs font-bold text-emerald-200 transition hover:bg-emerald-600/35 active:scale-[0.97]"
+          >
+            {gameOver ? "Summary" : "New Game"}
+          </button>
+        </div>
+      </footer>
+
+      {/* End-of-Run Summary Modal */}
+      {showEndModal && (
+        <EndMatchModal
+          mode={mode}
+          difficulty={difficulty}
+          dateKey={dateKey}
+          board={board}
+          blackCount={counts.black}
+          whiteCount={counts.white}
+          score={matchScore}
+          corners={blackCorners}
+          maxFlip={maxPlayerFlip}
+          diagnosis={diagnosis}
+          nextMilestone={nextMilestone}
+          signedIn={profile.signedIn}
+          displayName={activeDisplayName}
+          scoreSubmitted={scoreSubmitted}
+          submittingScore={submittingScore}
+          submitError={submitError}
+          shareText={shareText}
+          coachSummary={coachSummary}
+          matchKey={matchKey}
+          onPlayAgain={() => startMatch(mode, difficulty, dateKey)}
+          onOpenLeaderboard={() => {
+            setShowEndModal(false);
+            setLeaderboardOpen(true);
+          }}
+          onEquipTheme={(id) => {
+            handleSelectTheme(id);
+            showToast("Board theme equipped!", 1500);
+          }}
+          onSubmitGuestScore={handleSubmitGuestScore}
+          onDismiss={() => setShowEndModal(false)}
+        />
+      )}
+
+      {/* Leaderboard Drawer */}
+      {leaderboardOpen && (
+        <LeaderboardDrawer
+          initialTab={mode === "daily" ? "daily" : "classic"}
+          dateKey={dateKey}
+          signedIn={profile.signedIn}
+          displayName={activeDisplayName}
+          guestId={guest.anonId}
+          onUpdateDisplayName={handleUpdateDisplayName}
+          onClose={() => setLeaderboardOpen(false)}
+        />
+      )}
+
+      {/* Board Themes & Mastery Modal */}
+      <ThemesModal
+        open={themesOpen}
+        meta={meta}
+        onSelectTheme={(id) => {
+          handleSelectTheme(id);
+          setThemesOpen(false);
+        }}
+        onClose={() => setThemesOpen(false)}
+      />
+    </main>
+  );
+}
