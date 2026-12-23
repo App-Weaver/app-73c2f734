@@ -3,6 +3,7 @@
 import { useState, type FormEvent } from "react";
 import {
   BLACK,
+  DIFFICULTY_LABELS,
   WHITE,
   type Board,
   type Difficulty,
@@ -16,6 +17,7 @@ import type { OnlineRoomState } from "@/lib/othello/room";
 interface EndMatchModalProps {
   mode: GameMode;
   difficulty: Difficulty;
+  humanDisc: Disc;
   dateKey: string;
   board: Board;
   blackCount: number;
@@ -47,6 +49,7 @@ interface EndMatchModalProps {
 export function EndMatchModal({
   mode,
   difficulty,
+  humanDisc,
   dateKey,
   board,
   blackCount,
@@ -84,7 +87,13 @@ export function EndMatchModal({
   const isOnline = mode === "online";
   const isHumanVsHuman = isLocal2p || isOnline;
   const myColor: Disc =
-    isOnline && onlineRoom && onlineRoom.myColor === WHITE ? WHITE : BLACK;
+    isOnline && onlineRoom
+      ? onlineRoom.myColor === WHITE
+        ? WHITE
+        : BLACK
+      : isLocal2p
+        ? BLACK
+        : humanDisc;
   const myDiscs = myColor === BLACK ? blackCount : whiteCount;
   const oppDiscs = myColor === BLACK ? whiteCount : blackCount;
   const won = myDiscs > oppDiscs;
@@ -193,7 +202,7 @@ export function EndMatchModal({
                   ? "Pass & Play"
                   : mode === "online"
                     ? `Online Room • ${onlineRoom?.code ?? ""}`
-                    : `vs ${difficulty.charAt(0).toUpperCase() + difficulty.slice(1)} AI`}
+                    : `vs ${DIFFICULTY_LABELS[difficulty]} CPU`}
             </p>
             <h2 className={`mt-0.5 text-2xl font-bold tracking-tight ${titleColor}`}>
               {title}

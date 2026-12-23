@@ -1,3 +1,4 @@
+import { randomInt } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { getServerSession, getSessionUserIds } from "@/lib/auth/server";
 import { getSql } from "@/lib/db";
@@ -228,12 +229,23 @@ export async function POST(
         );
       }
 
+      // 50/50 coin flip to randomize who goes first (Black moves first in Othello)
+      const hostGoesFirst = randomInt(0, 2) === 0;
+      const finalBlackKey = hostGoesFirst ? room.black_player_key : caller.primaryKey;
+      const finalBlackName = hostGoesFirst ? room.black_name : caller.name;
+      const finalWhiteKey = hostGoesFirst ? caller.primaryKey : room.black_player_key;
+      const finalWhiteName = hostGoesFirst ? caller.name : room.black_name;
+      const coinFlipNotice = `Coin flip: ${finalBlackName} goes first (Black)!`;
+
       const updated = (await sql`
         UPDATE othello_rooms
         SET
-          white_player_key = ${caller.primaryKey},
-          white_name = ${caller.name},
+          black_player_key = ${finalBlackKey},
+          black_name = ${finalBlackName},
+          white_player_key = ${finalWhiteKey},
+          white_name = ${finalWhiteName},
           status = 'playing',
+          last_pass_notice = ${coinFlipNotice},
           updated_at = NOW()
         WHERE code = ${code}
           AND white_player_key IS NULL

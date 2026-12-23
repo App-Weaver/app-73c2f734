@@ -2,8 +2,21 @@ export type Disc = 1 | -1; // 1 = Black (moves first / human default), -1 = Whit
 export type Cell = 0 | Disc;
 export type Board = Cell[]; // length 64, row-major (r * 8 + c)
 
-export type Difficulty = "casual" | "tactician" | "grandmaster";
+export type Difficulty = "easy" | "medium" | "hard" | "extreme";
 export type GameMode = "classic" | "daily" | "local2p" | "online";
+
+export const DIFFICULTIES: readonly Difficulty[] = ["easy", "medium", "hard", "extreme"];
+
+export const DIFFICULTY_LABELS: Record<Difficulty, string> = {
+  easy: "Easy",
+  medium: "Medium",
+  hard: "Hard",
+  extreme: "Extreme",
+};
+
+export function randomStartingDisc(): Disc {
+  return Math.random() < 0.5 ? BLACK : WHITE;
+}
 
 export interface LegalMove {
   index: number;
@@ -359,11 +372,11 @@ export function chooseAiMove(
   const rng = seed !== undefined ? createRng(seed) : Math.random;
   const { empty } = countDiscs(board);
 
-  if (difficulty === "casual") {
-    // 35% greedy/random, 65% shallow 1-ply positional
+  if (difficulty === "easy") {
+    // 1-ply positional with generous noise so beginners have room to outplay
     const scored = moves.map((m) => {
       const next = applyMove(board, m.index, player)!.board;
-      const score = evaluateBoard(next, player) + (rng() - 0.5) * 45;
+      const score = evaluateBoard(next, player) + (rng() - 0.5) * 70;
       return { move: m, score };
     });
     scored.sort((a, b) => b.score - a.score);
@@ -371,19 +384,22 @@ export function chooseAiMove(
   }
 
   const baseDepth =
-    difficulty === "grandmaster"
+    difficulty === "extreme"
       ? empty <= 9
         ? empty
-        : 4
-      : empty <= 7
-        ? empty
-        : 3;
+        : 5
+      : difficulty === "hard"
+        ? empty <= 7
+          ? empty
+          : 3
+        : 2; // medium
 
   const opp: Disc = player === BLACK ? WHITE : BLACK;
   const ordered = orderMoves(moves);
   let bestMove = ordered[0];
   let bestScore = -Infinity;
-  const jitter = difficulty === "tactician" ? 6 : 0;
+  const jitter =
+    difficulty === "medium" ? 18 : difficulty === "hard" ? 4 : 0;
 
   for (let i = 0; i < ordered.length; i++) {
     const m = ordered[i];
@@ -415,11 +431,13 @@ export function calculateMatchScore(params: {
   const diffMult =
     mode === "daily"
       ? 1.25
-      : difficulty === "grandmaster"
-        ? 1.4
-        : difficulty === "tactician"
-          ? 1.15
-          : 1.0;
+      : difficulty === "extreme"
+        ? 1.5
+        : difficulty === "hard"
+          ? 1.25
+          : difficulty === "medium"
+            ? 1.05
+            : 0.9;
 
   const base = won ? 500 : draw ? 250 : 80;
   const marginPoints = Math.max(-150, margin * 12);

@@ -12,6 +12,8 @@ import {
 import {
   BLACK,
   CORNERS,
+  DIFFICULTIES,
+  DIFFICULTY_LABELS,
   WHITE,
   X_SQUARES,
   applyMove,
@@ -25,6 +27,7 @@ import {
   generateDailyBoard,
   getLegalMoves,
   hashStringToSeed,
+  randomStartingDisc,
   type Board,
   type Difficulty,
   type Disc,
@@ -78,7 +81,9 @@ interface Snapshot {
 export function OthelloApp() {
   const [dateKey, setDateKey] = useState<string>(() => getLocalDateKey());
   const [mode, setMode] = useState<GameMode>("classic");
-  const [difficulty, setDifficulty] = useState<Difficulty>("tactician");
+  const [difficulty, setDifficulty] = useState<Difficulty>("medium");
+  const [humanDisc, setHumanDisc] = useState<Disc>(BLACK);
+  const aiDisc: Disc = humanDisc === BLACK ? WHITE : BLACK;
 
   const [board, setBoard] = useState<Board>(() => createInitialBoard());
   const [turn, setTurn] = useState<Disc>(BLACK);
@@ -173,7 +178,11 @@ export function OthelloApp() {
       setHintIndex(null);
 
       if (opponentJustJoined) {
-        showToast(`${nextRoom.whiteName || "Opponent"} joined — Black moves first!`, 2400);
+        showToast(
+          nextRoom.lastPassNotice ||
+            `${nextRoom.blackName} goes first (Black)!`,
+          2800,
+        );
         playPlaceSound(meta.muted, true);
         triggerHaptic([12, 24, 12]);
       }
@@ -323,10 +332,13 @@ export function OthelloApp() {
         syncRoomUrl(data.room.code);
         setOnlineModalOpen(false);
         showToast(
-          data.room.myColor === WHITE
-            ? `Joined ${data.room.code} as White!`
-            : `Reconnected to room ${data.room.code}`,
-          2200,
+          data.room.lastPassNotice ||
+            (data.room.myColor === BLACK
+              ? `Joined ${data.room.code} — you go first (Black)!`
+              : data.room.myColor === WHITE
+                ? `Joined ${data.room.code} as White!`
+                : `Reconnected to room ${data.room.code}`),
+          2600,
         );
       } catch {
         setOnlineError("Network error joining room.");
@@ -347,6 +359,19 @@ export function OthelloApp() {
       if (!active) return;
       setMeta(loadMetaProgress());
       setGuest(loadGuestIdentity());
+      const hasRoomParam =
+        typeof window !== "undefined" &&
+        Boolean(new URLSearchParams(window.location.search).get("room"));
+      if (!hasRoomParam) {
+        const rolled = randomStartingDisc();
+        setHumanDisc(rolled);
+        showToast(
+          rolled === BLACK
+            ? "Coin flip: You go first (Black)"
+            : "Coin flip: CPU goes first (Black)",
+          2000,
+        );
+      }
     });
     void fetch("/api/profile", { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : null))
@@ -378,7 +403,7 @@ export function OthelloApp() {
       if (aiTimerRef.current) clearTimeout(aiTimerRef.current);
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
-  }, []);
+  }, [showToast]);
 
   // Auto-join ?room=CODE invite links once on initial mount
   useEffect(() => {
@@ -400,9 +425,12 @@ export function OthelloApp() {
       }
       const nextBoard =
         nextMode === "daily" ? generateDailyBoard(activeDateKey).board : createInitialBoard();
+      const nextHumanDisc: Disc =
+        nextMode === "classic" || nextMode === "daily" ? randomStartingDisc() : BLACK;
 
       setMode(nextMode);
       setDifficulty(nextDiff);
+      setHumanDisc(nextHumanDisc);
       setBoard(nextBoard);
       setTurn(BLACK);
       setHistory([]);
@@ -420,6 +448,14 @@ export function OthelloApp() {
       setMatchKey(`m-${Date.now().toString(36)}`);
       streakRef.current = 0;
       setMoveSeq((s) => s + 1);
+      if (nextMode === "classic" || nextMode === "daily") {
+        showToast(
+          nextHumanDisc === BLACK
+            ? "Coin flip: You go first (Black)"
+            : "Coin flip: CPU goes first (Black)",
+          2000,
+        );
+      }
       if (nextMode !== "online") {
         setOnlineRoom(null);
         setOnlineError(null);
@@ -428,7 +464,7 @@ export function OthelloApp() {
         syncRoomUrl(null);
       }
     },
-    [syncRoomUrl],
+    [showToast, syncRoomUrl],
   );
 
   // Poll active Online room every 1.5s (and immediately on tab focus)
@@ -482,7 +518,7 @@ export function OthelloApp() {
       setDateKey((prev) => {
         if (prev !== latest) {
           if (mode === "daily") {
-            startMatch("daily", "tactician", latest);
+            startMatch("daily", "hard", latest);
             showToast(`New Daily Board for ${formatReadableDate(latest)}!`, 2800);
           }
           return latest;
@@ -515,8 +551,10 @@ export function OthelloApp() {
   );
 
   const counts = useMemo(() => countDiscs(board), [board]);
-  const blackCorners = useMemo(() => countCorners(board, BLACK), [board]);
-  const whiteCorners = useMemo(() => countCorners(board, WHITE), [board]);
+  const playerDiscs = humanDisc === BLACK ? counts.black : counts.white;
+  const cpuDiscs = humanDisc === BLACK ? counts.white : counts.black;
+  const playerCorners = useMemo(() => countCorners(board, humanDisc), [board, humanDisc]);
+  const cpuCorners = useMemo(() => countCorners(board, aiDisc), [board, aiDisc]);
   const legalMoves = useMemo(
     () => (gameOver ? [] : getLegalMoves(board, turn)),
     [board, turn, gameOver],
@@ -525,22 +563,22 @@ export function OthelloApp() {
   const maxPlayerFlip = useMemo(() => {
     let max = 0;
     for (const m of history) {
-      if (m.player === BLACK && m.flips.length > max) max = m.flips.length;
+      if (m.player === humanDisc && m.flips.length > max) max = m.flips.length;
     }
     return max;
-  }, [history]);
+  }, [history, humanDisc]);
 
   const matchScore = useMemo(
     () =>
       calculateMatchScore({
-        playerDiscs: counts.black,
-        aiDiscs: counts.white,
-        corners: blackCorners,
+        playerDiscs,
+        aiDiscs: cpuDiscs,
+        corners: playerCorners,
         maxFlip: maxPlayerFlip,
-        difficulty: mode === "daily" ? "tactician" : difficulty,
+        difficulty: mode === "daily" ? "hard" : difficulty,
         mode,
       }),
-    [counts.black, counts.white, blackCorners, maxPlayerFlip, difficulty, mode],
+    [playerDiscs, cpuDiscs, playerCorners, maxPlayerFlip, difficulty, mode],
   );
 
   const diagnosis = useMemo(
@@ -548,9 +586,13 @@ export function OthelloApp() {
       diagnoseMatch(
         board,
         history,
-        mode === "online" && onlineRoom?.myColor === WHITE ? WHITE : BLACK,
+        mode === "online" && onlineRoom?.myColor === WHITE
+          ? WHITE
+          : mode === "local2p"
+            ? BLACK
+            : humanDisc,
       ),
-    [board, history, mode, onlineRoom?.myColor],
+    [board, history, humanDisc, mode, onlineRoom?.myColor],
   );
 
   const activeDisplayName = profile.signedIn ? profile.displayName : guest.displayName;
@@ -565,19 +607,21 @@ export function OthelloApp() {
       activeDiff: Difficulty;
       activeDate: string;
     }) => {
-      if (params.activeMode === "local2p") return;
+      if (params.activeMode === "local2p" || params.activeMode === "online") return;
       const finalCounts = countDiscs(params.finalBoard);
-      const finalCorners = countCorners(params.finalBoard, BLACK);
+      const finalPlayerDiscs = humanDisc === BLACK ? finalCounts.black : finalCounts.white;
+      const finalAiDiscs = humanDisc === BLACK ? finalCounts.white : finalCounts.black;
+      const finalCorners = countCorners(params.finalBoard, humanDisc);
       let finalMaxFlip = 0;
       for (const m of params.finalHistory) {
-        if (m.player === BLACK && m.flips.length > finalMaxFlip) finalMaxFlip = m.flips.length;
+        if (m.player === humanDisc && m.flips.length > finalMaxFlip) finalMaxFlip = m.flips.length;
       }
       const finalScore = calculateMatchScore({
-        playerDiscs: finalCounts.black,
-        aiDiscs: finalCounts.white,
+        playerDiscs: finalPlayerDiscs,
+        aiDiscs: finalAiDiscs,
         corners: finalCorners,
         maxFlip: finalMaxFlip,
-        difficulty: params.activeMode === "daily" ? "tactician" : params.activeDiff,
+        difficulty: params.activeMode === "daily" ? "hard" : params.activeDiff,
         mode: params.activeMode,
       });
 
@@ -596,9 +640,9 @@ export function OthelloApp() {
             guestId: profile.signedIn ? undefined : guest.anonId,
             displayName: resolvedName || undefined,
             score: finalScore,
-            playerDiscs: finalCounts.black,
-            aiDiscs: finalCounts.white,
-            difficulty: params.activeMode === "daily" ? "tactician" : params.activeDiff,
+            playerDiscs: finalPlayerDiscs,
+            aiDiscs: finalAiDiscs,
+            difficulty: params.activeMode === "daily" ? "hard" : params.activeDiff,
             corners: finalCorners,
             maxFlip: finalMaxFlip,
             moves: Math.max(1, params.finalHistory.length),
@@ -620,7 +664,7 @@ export function OthelloApp() {
         setSubmittingScore(false);
       }
     },
-    [activeDisplayName, guest.anonId, profile.signedIn],
+    [activeDisplayName, guest.anonId, humanDisc, profile.signedIn],
   );
 
   // Finalize game when neither player has a legal move
@@ -631,31 +675,43 @@ export function OthelloApp() {
       setGameOver(true);
 
       const finalCounts = countDiscs(finalBoard);
-      const won = finalCounts.black > finalCounts.white;
-      const draw = finalCounts.black === finalCounts.white;
-      const finalCorners = countCorners(finalBoard, BLACK);
+      const finalPlayerDiscs =
+        mode === "local2p"
+          ? finalCounts.black
+          : humanDisc === BLACK
+            ? finalCounts.black
+            : finalCounts.white;
+      const finalAiDiscs =
+        mode === "local2p"
+          ? finalCounts.white
+          : humanDisc === BLACK
+            ? finalCounts.white
+            : finalCounts.black;
+      const won = finalPlayerDiscs > finalAiDiscs;
+      const draw = finalPlayerDiscs === finalAiDiscs;
+      const finalCorners = countCorners(finalBoard, humanDisc);
       let finalMaxFlip = 0;
       for (const m of finalHistory) {
-        if (m.player === BLACK && m.flips.length > finalMaxFlip) finalMaxFlip = m.flips.length;
+        if (m.player === humanDisc && m.flips.length > finalMaxFlip) finalMaxFlip = m.flips.length;
       }
 
       playEndSound(meta.muted, won ? "win" : draw ? "draw" : "loss");
       triggerHaptic(won ? [20, 40, 20, 40, 35] : [30, 30]);
 
-      if (mode !== "local2p") {
+      if (mode !== "local2p" && mode !== "online") {
         const finalScore = calculateMatchScore({
-          playerDiscs: finalCounts.black,
-          aiDiscs: finalCounts.white,
+          playerDiscs: finalPlayerDiscs,
+          aiDiscs: finalAiDiscs,
           corners: finalCorners,
           maxFlip: finalMaxFlip,
-          difficulty: mode === "daily" ? "tactician" : difficulty,
+          difficulty: mode === "daily" ? "hard" : difficulty,
           mode,
         });
 
         setMeta((prev) => {
           const updated = recordMatchIntoMeta(prev, {
             won,
-            difficulty: mode === "daily" ? "tactician" : difficulty,
+            difficulty: mode === "daily" ? "hard" : difficulty,
             isDaily: mode === "daily",
             dateKey,
             corners: finalCorners,
@@ -671,7 +727,7 @@ export function OthelloApp() {
           void bridgeRef.current?.reportProgress({
             date: dateKey,
             status: "solved",
-            summaryNote: `${finalCounts.black}–${finalCounts.white} • Score ${finalScore}`,
+            summaryNote: `${finalPlayerDiscs}–${finalAiDiscs} • Score ${finalScore}`,
             metrics: {
               score: finalScore,
               moves: finalHistory.length,
@@ -702,6 +758,7 @@ export function OthelloApp() {
       dateKey,
       difficulty,
       guest.displayName,
+      humanDisc,
       matchStartMs,
       meta.muted,
       mode,
@@ -733,19 +790,20 @@ export function OthelloApp() {
       const nextHistory = [...currentHistory, record];
 
       // Tactile feedback: sound, haptics, particles, shake
-      if (player === BLACK) {
+      const isHumanMove = mode === "local2p" || player === humanDisc;
+      if (isHumanMove) {
         streakRef.current = flips.length >= 3 || isCorner ? streakRef.current + 1 : 0;
       }
       playPlaceSound(meta.muted, isCorner);
-      playFlipCascade(meta.muted, flips.length, player === BLACK ? streakRef.current : 0);
+      playFlipCascade(meta.muted, flips.length, isHumanMove ? streakRef.current : 0);
       if (isCorner) {
         triggerHaptic([16, 28, 22]);
         setShakeLevel("lg");
-        showToast(player === BLACK ? "Corner Seized! +45" : "Opponent took a corner", 1500);
+        showToast(isHumanMove ? "Corner Seized! +45" : "CPU took a corner", 1500);
       } else if (flips.length >= 4) {
         triggerHaptic([12, 20, 14]);
         setShakeLevel("sm");
-        if (player === BLACK) showToast(`+${flips.length} Chain Flip!`, 1200);
+        if (isHumanMove) showToast(`+${flips.length} Chain Flip!`, 1200);
       } else {
         triggerHaptic(10);
         setShakeLevel("none");
@@ -789,11 +847,13 @@ export function OthelloApp() {
         setHistory([...nextHistory, passRecord]);
         playPassSound(meta.muted);
         showToast(
-          opponent === WHITE
-            ? mode === "local2p"
+          mode === "local2p"
+            ? opponent === WHITE
               ? "White has no moves — Black goes again!"
-              : "AI passed — your turn again!"
-            : "No legal moves — turn passed",
+              : "Black has no moves — White goes again!"
+            : opponent === aiDisc
+              ? "CPU passed — your turn again!"
+              : "No legal moves — CPU goes again",
           1900,
         );
         setTurn(player);
@@ -803,26 +863,26 @@ export function OthelloApp() {
       // Neither player can move — match over
       finalizeGame(nextBoard, nextHistory);
     },
-    [finalizeGame, meta.muted, mode, showToast],
+    [aiDisc, finalizeGame, humanDisc, meta.muted, mode, showToast],
   );
 
-  const aiThinking = !gameOver && (mode === "classic" || mode === "daily") && turn === WHITE;
+  const aiThinking = !gameOver && (mode === "classic" || mode === "daily") && turn === aiDisc;
 
-  // Trigger AI move when it's White's turn in Classic / Daily mode
+  // Trigger CPU move when it's CPU's turn in Classic / Daily mode
   useEffect(() => {
     if (!aiThinking) return;
 
-    const effectiveDifficulty: Difficulty = mode === "daily" ? "tactician" : difficulty;
-    const delayMs = effectiveDifficulty === "grandmaster" ? 360 : 300;
+    const effectiveDifficulty: Difficulty = mode === "daily" ? "hard" : difficulty;
+    const delayMs = effectiveDifficulty === "extreme" ? 360 : 300;
 
     aiTimerRef.current = setTimeout(() => {
       const seed =
         mode === "daily"
           ? hashStringToSeed(`${dateKey}:ply:${history.length}`)
           : undefined;
-      const move = chooseAiMove(board, WHITE, effectiveDifficulty, seed);
+      const move = chooseAiMove(board, aiDisc, effectiveDifficulty, seed);
       if (move) {
-        commitMove(move.index, WHITE, board, history);
+        commitMove(move.index, aiDisc, board, history);
       }
     }, delayMs);
 
@@ -832,7 +892,7 @@ export function OthelloApp() {
         aiTimerRef.current = null;
       }
     };
-  }, [aiThinking, board, commitMove, dateKey, difficulty, history, mode]);
+  }, [aiDisc, aiThinking, board, commitMove, dateKey, difficulty, history, mode]);
 
   const handleOnlineMove = useCallback(
     async (index: number) => {
@@ -898,7 +958,7 @@ export function OthelloApp() {
         void handleOnlineMove(index);
         return;
       }
-      if (mode !== "local2p" && turn !== BLACK) return;
+      if (mode !== "local2p" && turn !== humanDisc) return;
 
       // Save undo snapshot before human move
       setUndoStack((prev) => [
@@ -907,7 +967,7 @@ export function OthelloApp() {
       ]);
       commitMove(index, turn, board, history);
     },
-    [aiThinking, board, commitMove, gameOver, handleOnlineMove, history, lastMoveIndex, mode, turn],
+    [aiThinking, board, commitMove, gameOver, handleOnlineMove, history, humanDisc, lastMoveIndex, mode, turn],
   );
 
   const handleUndo = useCallback(() => {
@@ -928,7 +988,7 @@ export function OthelloApp() {
 
   const handleHint = useCallback(() => {
     if (gameOver || aiThinking || legalMoves.length === 0) return;
-    const best = chooseAiMove(board, turn, "tactician");
+    const best = chooseAiMove(board, turn, "hard");
     if (best) {
       setHintIndex(best.index);
       const isCorner = (CORNERS as readonly number[]).includes(best.index);
@@ -1032,7 +1092,7 @@ export function OthelloApp() {
             onlineRoom.turn === onlineRoom.myColor &&
             !onlineSubmittingMove,
         )
-      : !gameOver && !aiThinking && (mode === "local2p" || turn === BLACK);
+      : !gameOver && !aiThinking && (mode === "local2p" || turn === humanDisc);
   const totalDiscs = counts.black + counts.white;
   const blackPct = totalDiscs > 0 ? (counts.black / totalDiscs) * 100 : 50;
 
@@ -1042,12 +1102,13 @@ export function OthelloApp() {
         isDaily: mode === "daily",
         dateKey,
         board,
-        playerDiscs: counts.black,
-        aiDiscs: counts.white,
+        playerDiscs,
+        aiDiscs: cpuDiscs,
         score: matchScore,
-        corners: blackCorners,
+        corners: playerCorners,
+        humanDisc,
       }),
-    [blackCorners, board, counts.black, counts.white, dateKey, matchScore, mode],
+    [board, cpuDiscs, dateKey, humanDisc, matchScore, mode, playerCorners, playerDiscs],
   );
 
   const coachSummary = useMemo(() => {
@@ -1055,17 +1116,19 @@ export function OthelloApp() {
       .slice(-10)
       .map((m) => `${m.player === BLACK ? "B" : "W"}:${coordLabel(m.index)}(+${m.flips.length})`)
       .join(", ");
-    return `Othello match (${mode}, vs ${difficulty}). Final score: Black(Player) ${counts.black} vs White(AI) ${counts.white}. Player corners: ${blackCorners}/4, AI corners: ${whiteCorners}/4. Biggest player flip: ${maxPlayerFlip}. Diagnosis: ${diagnosis.headline}. Last moves: ${recentMoves}`;
+    const playerColorName = humanDisc === BLACK ? "Black" : "White";
+    return `Othello match (${mode}, vs ${DIFFICULTY_LABELS[difficulty]} CPU). Player played ${playerColorName}. Final score: Player ${playerDiscs} vs CPU ${cpuDiscs}. Player corners: ${playerCorners}/4, CPU corners: ${cpuCorners}/4. Biggest player flip: ${maxPlayerFlip}. Diagnosis: ${diagnosis.headline}. Last moves: ${recentMoves}`;
   }, [
-    blackCorners,
-    counts.black,
-    counts.white,
+    cpuCorners,
+    cpuDiscs,
     diagnosis.headline,
     difficulty,
     history,
+    humanDisc,
     maxPlayerFlip,
     mode,
-    whiteCorners,
+    playerCorners,
+    playerDiscs,
   ]);
 
   return (
@@ -1092,7 +1155,7 @@ export function OthelloApp() {
                     ? onlineRoom
                       ? `Online • Room ${onlineRoom.code}`
                       : "Online 2-Player"
-                    : `vs ${difficulty.charAt(0).toUpperCase() + difficulty.slice(1)}`}
+                    : `vs ${DIFFICULTY_LABELS[difficulty]} CPU`}
             </p>
           </div>
         </div>
@@ -1165,7 +1228,9 @@ export function OthelloApp() {
                       : onlineRoom.blackName
                     : mode === "local2p"
                       ? "Black"
-                      : "You"}
+                      : humanDisc === BLACK
+                        ? "You"
+                        : "CPU"}
                 </span>
               </div>
             </div>
@@ -1187,22 +1252,24 @@ export function OthelloApp() {
                       ? "Your turn"
                       : `${onlineRoom.turn === BLACK ? onlineRoom.blackName : onlineRoom.whiteName || "Opponent"}'s turn`
                 : gameOver
-                  ? counts.black > counts.white
-                    ? mode === "local2p"
+                  ? mode === "local2p"
+                    ? counts.black > counts.white
                       ? "Black Wins"
-                      : "Victory"
-                    : counts.black === counts.white
-                      ? "Draw"
-                      : mode === "local2p"
-                        ? "White Wins"
+                      : counts.black === counts.white
+                        ? "Draw"
+                        : "White Wins"
+                    : playerDiscs > cpuDiscs
+                      ? "Victory"
+                      : playerDiscs === cpuDiscs
+                        ? "Draw"
                         : "Defeat"
                   : aiThinking
-                    ? "AI thinking…"
-                    : turn === BLACK
-                      ? mode === "local2p"
+                    ? "CPU thinking…"
+                    : mode === "local2p"
+                      ? turn === BLACK
                         ? "Black's turn"
-                        : "Your turn"
-                      : "White's turn"}
+                        : "White's turn"
+                      : "Your turn"}
             </span>
             {/* 4 Corner Control Pips */}
             <div className="mt-1 flex items-center gap-1" title="Corner control">
@@ -1240,7 +1307,9 @@ export function OthelloApp() {
                       : "Waiting…"
                     : mode === "local2p"
                       ? "White"
-                      : "AI"}
+                      : humanDisc === WHITE
+                        ? "You"
+                        : "CPU"}
                 </span>
                 <span className="font-mono text-lg font-bold leading-none text-white">
                   {counts.white}
@@ -1318,59 +1387,61 @@ export function OthelloApp() {
 
       {/* Bottom Thumb-Zone Controls (>=44px touch targets) */}
       <footer className="w-full max-w-[440px] space-y-2 pt-1">
-        {/* Mode & Difficulty Row */}
-        <div className="flex items-center gap-1.5">
-          <div className="grid flex-1 grid-cols-4 gap-1 rounded-2xl border border-white/10 bg-black/35 p-1">
-            {(
-              [
-                { id: "classic", label: "Classic" },
-                { id: "daily", label: "Daily" },
-                { id: "local2p", label: "2P" },
-                { id: "online", label: "Online" },
-              ] as const
-            ).map((item) => (
+        {/* Mode Row */}
+        <div className="grid grid-cols-4 gap-1 rounded-2xl border border-white/10 bg-black/35 p-1">
+          {(
+            [
+              { id: "classic", label: "Classic" },
+              { id: "daily", label: "Daily" },
+              { id: "local2p", label: "2P" },
+              { id: "online", label: "Online" },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => {
+                if (item.id === "online") {
+                  setOnlineError(null);
+                  setOnlineModalOpen(true);
+                } else {
+                  startMatch(item.id, difficulty, dateKey);
+                }
+              }}
+              className={`min-h-[44px] rounded-xl text-xs font-semibold transition active:scale-[0.97] ${
+                mode === item.id
+                  ? "bg-emerald-500 text-slate-950 shadow"
+                  : "text-emerald-100/75 hover:bg-white/5 hover:text-white"
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        {/* CPU Difficulty Selector (Easy / Medium / Hard / Extreme) */}
+        {mode === "classic" && (
+          <div
+            role="group"
+            aria-label="CPU difficulty"
+            className="grid grid-cols-4 gap-1 rounded-2xl border border-amber-300/15 bg-black/30 p-1"
+          >
+            {DIFFICULTIES.map((level) => (
               <button
-                key={item.id}
+                key={level}
                 type="button"
-                onClick={() => {
-                  if (item.id === "online") {
-                    setOnlineError(null);
-                    setOnlineModalOpen(true);
-                  } else {
-                    startMatch(item.id, difficulty, dateKey);
-                  }
-                }}
-                className={`min-h-[44px] rounded-xl text-xs font-semibold transition active:scale-[0.97] ${
-                  mode === item.id
-                    ? "bg-emerald-500 text-slate-950 shadow"
-                    : "text-emerald-100/75 hover:bg-white/5 hover:text-white"
+                onClick={() => startMatch("classic", level, dateKey)}
+                className={`min-h-[40px] rounded-xl text-xs font-semibold transition active:scale-[0.97] ${
+                  difficulty === level
+                    ? "bg-amber-400 text-slate-950 shadow"
+                    : "text-amber-100/70 hover:bg-white/5 hover:text-white"
                 }`}
               >
-                {item.label}
+                {DIFFICULTY_LABELS[level]}
               </button>
             ))}
           </div>
-
-          {mode === "classic" && (
-            <button
-              type="button"
-              onClick={() => {
-                const order: Difficulty[] = ["casual", "tactician", "grandmaster"];
-                const next = order[(order.indexOf(difficulty) + 1) % order.length];
-                startMatch("classic", next, dateKey);
-                showToast(`AI: ${next.charAt(0).toUpperCase() + next.slice(1)}`, 1200);
-              }}
-              aria-label="Cycle AI difficulty"
-              className="min-h-[48px] shrink-0 rounded-2xl border border-amber-300/25 bg-amber-400/10 px-3 text-xs font-semibold text-amber-200 transition hover:bg-amber-400/20 active:scale-[0.97]"
-            >
-              {difficulty === "casual"
-                ? "Casual"
-                : difficulty === "tactician"
-                  ? "Tactician"
-                  : "Master"}
-            </button>
-          )}
-        </div>
+        )}
 
         {/* Tactical Action Row */}
         <div className="grid grid-cols-3 gap-2">
@@ -1421,12 +1492,13 @@ export function OthelloApp() {
         <EndMatchModal
           mode={mode}
           difficulty={difficulty}
+          humanDisc={humanDisc}
           dateKey={dateKey}
           board={board}
           blackCount={counts.black}
           whiteCount={counts.white}
           score={matchScore}
-          corners={blackCorners}
+          corners={playerCorners}
           maxFlip={maxPlayerFlip}
           diagnosis={diagnosis}
           nextMilestone={nextMilestone}

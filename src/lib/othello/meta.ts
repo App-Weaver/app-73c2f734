@@ -1,6 +1,6 @@
 "use client";
 
-import type { Board, Difficulty } from "./engine";
+import type { Board, Difficulty, Disc } from "./engine";
 import { BLACK, CORNERS, WHITE } from "./engine";
 
 export type BoardThemeId = "emerald" | "kyoto" | "midnight" | "crimson";
@@ -63,7 +63,7 @@ export const BOARD_THEMES: BoardTheme[] = [
     id: "crimson",
     name: "Grandmaster Velvet",
     subtitle: "Deep burgundy felt & gilded discs",
-    unlockHint: "Beat Tactician AI or finish 1 Daily Board",
+    unlockHint: "Beat Hard CPU or finish 1 Daily Board",
     boardBg: "bg-[#611d2a]",
     cellBg: "bg-[#732333]",
     cellBorder: "border-[#4a141f]",
@@ -77,8 +77,8 @@ export const BOARD_THEMES: BoardTheme[] = [
 export interface MetaProgress {
   gamesPlayed: number;
   wins: number;
-  tacticianWins: number;
-  grandmasterWins: number;
+  hardWins: number;
+  extremeWins: number;
   totalCorners: number;
   bestFlipChain: number;
   bestScore: number;
@@ -109,8 +109,8 @@ export function getDefaultMeta(): MetaProgress {
   return {
     gamesPlayed: 0,
     wins: 0,
-    tacticianWins: 0,
-    grandmasterWins: 0,
+    hardWins: 0,
+    extremeWins: 0,
     totalCorners: 0,
     bestFlipChain: 0,
     bestScore: 0,
@@ -125,10 +125,15 @@ export function loadMetaProgress(): MetaProgress {
   try {
     const raw = window.localStorage.getItem(META_STORAGE_KEY);
     if (!raw) return getDefaultMeta();
-    const parsed = JSON.parse(raw) as Partial<MetaProgress>;
+    const parsed = JSON.parse(raw) as Partial<MetaProgress> & {
+      tacticianWins?: number;
+      grandmasterWins?: number;
+    };
     return {
       ...getDefaultMeta(),
       ...parsed,
+      hardWins: parsed.hardWins ?? parsed.tacticianWins ?? 0,
+      extremeWins: parsed.extremeWins ?? parsed.grandmasterWins ?? 0,
       dailyCompletedDates: Array.isArray(parsed.dailyCompletedDates)
         ? parsed.dailyCompletedDates.filter((d): d is string => typeof d === "string")
         : [],
@@ -204,12 +209,12 @@ export function getMilestones(meta: MetaProgress): MilestoneStatus[] {
       themeId: "midnight",
     },
     {
-      id: "tactician-badge",
-      title: "Tactician's Velvet",
+      id: "hard-badge",
+      title: "Hard Mode Victor",
       rewardLabel: "Unlocks Grandmaster Velvet board",
-      current: Math.min(meta.tacticianWins + meta.dailyCompletedDates.length, 1),
+      current: Math.min(meta.hardWins + meta.extremeWins + meta.dailyCompletedDates.length, 1),
       target: 1,
-      unlocked: meta.tacticianWins >= 1 || meta.dailyCompletedDates.length >= 1,
+      unlocked: meta.hardWins >= 1 || meta.extremeWins >= 1 || meta.dailyCompletedDates.length >= 1,
       themeId: "crimson",
     },
     {
@@ -229,12 +234,12 @@ export function getMilestones(meta: MetaProgress): MilestoneStatus[] {
       unlocked: meta.bestFlipChain >= 6,
     },
     {
-      id: "grandmaster-slayer",
-      title: "Beat Grandmaster AI",
-      rewardLabel: "Grandmaster Crown",
-      current: Math.min(meta.grandmasterWins, 1),
+      id: "extreme-slayer",
+      title: "Beat Extreme CPU",
+      rewardLabel: "Extreme Mastery Crown",
+      current: Math.min(meta.extremeWins, 1),
       target: 1,
-      unlocked: meta.grandmasterWins >= 1,
+      unlocked: meta.extremeWins >= 1,
     },
   ];
 }
@@ -286,10 +291,10 @@ export function recordMatchIntoMeta(
     ...prev,
     gamesPlayed: prev.gamesPlayed + 1,
     wins: prev.wins + (result.won ? 1 : 0),
-    tacticianWins:
-      prev.tacticianWins + (result.won && result.difficulty === "tactician" ? 1 : 0),
-    grandmasterWins:
-      prev.grandmasterWins + (result.won && result.difficulty === "grandmaster" ? 1 : 0),
+    hardWins:
+      prev.hardWins + (result.won && result.difficulty === "hard" ? 1 : 0),
+    extremeWins:
+      prev.extremeWins + (result.won && result.difficulty === "extreme" ? 1 : 0),
     totalCorners: prev.totalCorners + result.corners,
     bestFlipChain: Math.max(prev.bestFlipChain, result.maxFlip),
     bestScore: Math.max(prev.bestScore, result.score),
@@ -308,8 +313,9 @@ export function buildShareText(params: {
   aiDiscs: number;
   score: number;
   corners: number;
+  humanDisc?: Disc;
 }): string {
-  const { isDaily, dateKey, board, playerDiscs, aiDiscs, score, corners } = params;
+  const { isDaily, dateKey, board, playerDiscs, aiDiscs, score, corners, humanDisc = BLACK } = params;
   const header = isDaily
     ? `Othello Daily • ${dateKey}`
     : `Othello Match`;
@@ -335,6 +341,6 @@ export function buildShareText(params: {
     rows.push(line);
   }
 
-  const cornerStr = CORNERS.map((idx) => (board[idx] === BLACK ? "◆" : "◇")).join("");
+  const cornerStr = CORNERS.map((idx) => (board[idx] === humanDisc ? "◆" : "◇")).join("");
   return `${header}\n${outcome} ${playerDiscs}–${aiDiscs} • Score ${score} • Corners ${corners}/4 (${cornerStr})\n${rows.join("\n")}`;
 }
