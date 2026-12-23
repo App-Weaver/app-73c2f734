@@ -1,7 +1,16 @@
 "use client";
 
 import type { Board, Difficulty, Disc } from "./engine";
-import { BLACK, CORNERS, WHITE } from "./engine";
+import {
+  BLACK,
+  CORNERS,
+  CUSTOM_ELO_MAX,
+  CUSTOM_ELO_MIN,
+  DEFAULT_CUSTOM_CPU_ELO,
+  DEFAULT_PLAYER_ELO,
+  WHITE,
+  clampElo,
+} from "./engine";
 
 export type BoardThemeId = "emerald" | "kyoto" | "midnight" | "crimson";
 
@@ -82,6 +91,9 @@ export interface MetaProgress {
   totalCorners: number;
   bestFlipChain: number;
   bestScore: number;
+  elo: number;
+  peakElo: number;
+  customCpuElo: number;
   dailyCompletedDates: string[]; // cumulative, never resets on missed days
   selectedTheme: BoardThemeId;
   muted: boolean;
@@ -118,6 +130,9 @@ export function getDefaultMeta(): MetaProgress {
     totalCorners: 0,
     bestFlipChain: 0,
     bestScore: 0,
+    elo: DEFAULT_PLAYER_ELO,
+    peakElo: DEFAULT_PLAYER_ELO,
+    customCpuElo: DEFAULT_CUSTOM_CPU_ELO,
     dailyCompletedDates: [],
     selectedTheme: "emerald",
     muted: false,
@@ -133,11 +148,21 @@ export function loadMetaProgress(): MetaProgress {
       hardWins?: number;
       extremeWins?: number;
     };
+    const elo = typeof parsed.elo === "number" ? clampElo(parsed.elo) : DEFAULT_PLAYER_ELO;
+    const peakElo =
+      typeof parsed.peakElo === "number" ? Math.max(elo, clampElo(parsed.peakElo)) : elo;
+    const customCpuElo =
+      typeof parsed.customCpuElo === "number"
+        ? clampElo(parsed.customCpuElo, CUSTOM_ELO_MIN, CUSTOM_ELO_MAX)
+        : DEFAULT_CUSTOM_CPU_ELO;
     return {
       ...getDefaultMeta(),
       ...parsed,
       masterWins: parsed.masterWins ?? parsed.hardWins ?? 0,
       grandmasterWins: parsed.grandmasterWins ?? parsed.extremeWins ?? 0,
+      elo,
+      peakElo,
+      customCpuElo,
       dailyCompletedDates: Array.isArray(parsed.dailyCompletedDates)
         ? parsed.dailyCompletedDates.filter((d): d is string => typeof d === "string")
         : [],
@@ -288,12 +313,14 @@ export function recordMatchIntoMeta(
     corners: number;
     maxFlip: number;
     score: number;
+    newElo?: number;
   },
 ): MetaProgress {
   const dailySet = new Set(prev.dailyCompletedDates);
   if (result.isDaily) {
     dailySet.add(result.dateKey);
   }
+  const nextElo = result.newElo !== undefined ? clampElo(result.newElo) : prev.elo;
   return {
     ...prev,
     gamesPlayed: prev.gamesPlayed + 1,
@@ -305,6 +332,8 @@ export function recordMatchIntoMeta(
     totalCorners: prev.totalCorners + result.corners,
     bestFlipChain: Math.max(prev.bestFlipChain, result.maxFlip),
     bestScore: Math.max(prev.bestScore, result.score),
+    elo: nextElo,
+    peakElo: Math.max(prev.peakElo, nextElo),
     dailyCompletedDates: Array.from(dailySet).sort(),
   };
 }

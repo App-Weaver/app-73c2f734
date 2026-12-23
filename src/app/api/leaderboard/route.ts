@@ -9,6 +9,7 @@ const ALLOWED_DIFFICULTIES = new Set([
   "tactician",
   "master",
   "grandmaster",
+  "custom",
 ]);
 
 export async function GET(req: NextRequest) {

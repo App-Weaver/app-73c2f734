@@ -17,6 +17,8 @@ import type { OnlineRoomState } from "@/lib/othello/room";
 interface EndMatchModalProps {
   mode: GameMode;
   difficulty: Difficulty;
+  cpuElo: number;
+  eloChange: { before: number; after: number; delta: number } | null;
   humanDisc: Disc;
   dateKey: string;
   board: Board;
@@ -49,6 +51,8 @@ interface EndMatchModalProps {
 export function EndMatchModal({
   mode,
   difficulty,
+  cpuElo,
+  eloChange,
   humanDisc,
   dateKey,
   board,
@@ -202,7 +206,7 @@ export function EndMatchModal({
                   ? "Pass & Play"
                   : mode === "online"
                     ? `Online Room • ${onlineRoom?.code ?? ""}`
-                    : `vs ${DIFFICULTY_LABELS[difficulty]} CPU`}
+                    : `vs ${DIFFICULTY_LABELS[difficulty]} CPU · ${cpuElo} Elo`}
             </p>
             <h2 className={`mt-0.5 text-2xl font-bold tracking-tight ${titleColor}`}>
               {title}
@@ -216,6 +220,29 @@ export function EndMatchModal({
             <span className="inline-block h-3.5 w-3.5 rounded-full bg-stone-100" />
           </div>
         </div>
+
+        {/* Elo Rating Change Banner */}
+        {eloChange && (
+          <div className="mt-3 flex items-center justify-between rounded-2xl border border-white/10 bg-black/35 px-3.5 py-2 text-xs">
+            <span className="font-medium text-emerald-100/75">Elo Rating</span>
+            <span className="flex items-center gap-2 font-mono font-bold">
+              <span className="text-white/60">{eloChange.before}</span>
+              <span className="text-white/30">→</span>
+              <span className="text-white">{eloChange.after}</span>
+              <span
+                className={`rounded-lg px-2 py-0.5 text-[11px] ${
+                  eloChange.delta > 0
+                    ? "bg-emerald-500/20 text-emerald-300"
+                    : eloChange.delta < 0
+                      ? "bg-rose-500/20 text-rose-300"
+                      : "bg-amber-400/15 text-amber-200"
+                }`}
+              >
+                {eloChange.delta > 0 ? `+${eloChange.delta}` : eloChange.delta}
+              </span>
+            </span>
+          </div>
+        )}
 
         {/* Score Strip (AI modes) */}
         {!isHumanVsHuman && (

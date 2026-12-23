@@ -2,7 +2,7 @@ export type Disc = 1 | -1; // 1 = Black (moves first / human default), -1 = Whit
 export type Cell = 0 | Disc;
 export type Board = Cell[]; // length 64, row-major (r * 8 + c)
 
-export type Difficulty = "casual" | "tactician" | "master" | "grandmaster";
+export type Difficulty = "casual" | "tactician" | "master" | "grandmaster" | "custom";
 export type GameMode = "classic" | "daily" | "local2p" | "online";
 
 export const DIFFICULTIES: readonly Difficulty[] = [
@@ -10,6 +10,7 @@ export const DIFFICULTIES: readonly Difficulty[] = [
   "tactician",
   "master",
   "grandmaster",
+  "custom",
 ];
 
 export const DIFFICULTY_LABELS: Record<Difficulty, string> = {
@@ -17,7 +18,59 @@ export const DIFFICULTY_LABELS: Record<Difficulty, string> = {
   tactician: "Tactician",
   master: "Master",
   grandmaster: "Grandmaster",
+  custom: "Custom",
 };
+
+export const DEFAULT_PLAYER_ELO = 1200;
+export const MIN_ELO = 400;
+export const MAX_ELO = 2400;
+export const CUSTOM_ELO_MIN = 600;
+export const CUSTOM_ELO_MAX = 2200;
+export const DEFAULT_CUSTOM_CPU_ELO = 1350;
+
+export const CPU_FIXED_ELO: Record<Exclude<Difficulty, "custom">, number> = {
+  casual: 800,
+  tactician: 1200,
+  master: 1600,
+  grandmaster: 2000,
+};
+
+export function clampElo(elo: number, min = MIN_ELO, max = MAX_ELO): number {
+  if (!Number.isFinite(elo)) return DEFAULT_PLAYER_ELO;
+  return Math.max(min, Math.min(max, Math.round(elo)));
+}
+
+export function getCpuElo(
+  difficulty: Difficulty,
+  customElo = DEFAULT_CUSTOM_CPU_ELO,
+): number {
+  if (difficulty === "custom") {
+    return clampElo(customElo, CUSTOM_ELO_MIN, CUSTOM_ELO_MAX);
+  }
+  return CPU_FIXED_ELO[difficulty];
+}
+
+export function getEloTierLabel(elo: number): string {
+  if (elo < 800) return "Novice";
+  if (elo < 1050) return "Casual";
+  if (elo < 1350) return "Tactician";
+  if (elo < 1550) return "Expert";
+  if (elo < 1850) return "Master";
+  if (elo < 2100) return "Grandmaster";
+  return "Apex";
+}
+
+export function calculateEloDelta(
+  playerElo: number,
+  opponentElo: number,
+  outcome: 1 | 0.5 | 0,
+  kFactor = 32,
+): { newElo: number; delta: number } {
+  const expected = 1 / (1 + Math.pow(10, (opponentElo - playerElo) / 400));
+  const rawDelta = Math.round(kFactor * (outcome - expected));
+  const newElo = clampElo(playerElo + rawDelta);
+  return { newElo, delta: newElo - playerElo };
+}
 
 export function randomStartingDisc(): Disc {
   return Math.random() < 0.5 ? BLACK : WHITE;
@@ -369,6 +422,7 @@ export function chooseAiMove(
   player: Disc,
   difficulty: Difficulty,
   seed?: number,
+  customElo?: number,
 ): LegalMove | null {
   const moves = getLegalMoves(board, player);
   if (moves.length === 0) return null;
@@ -376,6 +430,59 @@ export function chooseAiMove(
 
   const rng = seed !== undefined ? createRng(seed) : Math.random;
   const { empty } = countDiscs(board);
+
+  if (difficulty === "custom") {
+    const elo = clampElo(customElo ?? DEFAULT_CUSTOM_CPU_ELO, CUSTOM_ELO_MIN, CUSTOM_ELO_MAX);
+    if (elo < 950) {
+      // Lower Elo: occasional blunder + high positional noise scaled by Elo
+      const blunderChance = Math.max(0, (900 - elo) / 1000);
+      if (rng() < blunderChance) {
+        return moves[Math.floor(rng() * moves.length)];
+      }
+      const noise = 50 + ((950 - elo) / 350) * 90;
+      const scored = moves.map((m) => {
+        const next = applyMove(board, m.index, player)!.board;
+        const score = evaluateBoard(next, player) + (rng() - 0.5) * noise;
+        return { move: m, score };
+      });
+      scored.sort((a, b) => b.score - a.score);
+      return scored[0].move;
+    }
+
+    const opp: Disc = player === BLACK ? WHITE : BLACK;
+    const ordered = orderMoves(moves);
+    let baseDepth = 2;
+    let jitter = 0;
+
+    if (elo < 1350) {
+      baseDepth = 2;
+      jitter = Math.round(40 - ((elo - 950) / 400) * 28);
+    } else if (elo < 1750) {
+      baseDepth = elo >= 1550 && empty <= 7 ? empty : 3;
+      jitter = Math.round(12 - ((elo - 1350) / 400) * 10);
+    } else if (elo < 2050) {
+      baseDepth = empty <= 8 ? empty : 4;
+      jitter = Math.max(0, Math.round(2 - ((elo - 1750) / 300) * 2));
+    } else {
+      baseDepth = empty <= 9 ? empty : 5;
+      jitter = 0;
+    }
+
+    let bestMove = ordered[0];
+    let bestScore = -Infinity;
+    for (let i = 0; i < ordered.length; i++) {
+      const m = ordered[i];
+      const next = applyMove(board, m.index, player)!.board;
+      const score =
+        alphabeta(next, baseDepth - 1, -Infinity, Infinity, opp, player) +
+        (jitter > 0 ? (rng() - 0.5) * jitter : 0);
+      if (score > bestScore) {
+        bestScore = score;
+        bestMove = m;
+      }
+    }
+    return bestMove;
+  }
 
   if (difficulty === "casual") {
     // 1-ply positional with generous noise so beginners have room to outplay
@@ -428,21 +535,28 @@ export function calculateMatchScore(params: {
   maxFlip: number;
   difficulty: Difficulty;
   mode: GameMode;
+  customElo?: number;
 }): number {
-  const { playerDiscs, aiDiscs, corners, maxFlip, difficulty, mode } = params;
+  const { playerDiscs, aiDiscs, corners, maxFlip, difficulty, mode, customElo } = params;
   const margin = playerDiscs - aiDiscs;
   const won = margin > 0;
   const draw = margin === 0;
   const diffMult =
     mode === "daily"
       ? 1.25
-      : difficulty === "grandmaster"
-        ? 1.5
-        : difficulty === "master"
-          ? 1.25
-          : difficulty === "tactician"
-            ? 1.05
-            : 0.9;
+      : difficulty === "custom"
+        ? 0.85 +
+          ((clampElo(customElo ?? DEFAULT_CUSTOM_CPU_ELO, CUSTOM_ELO_MIN, CUSTOM_ELO_MAX) -
+            CUSTOM_ELO_MIN) /
+            (CUSTOM_ELO_MAX - CUSTOM_ELO_MIN)) *
+            0.75
+        : difficulty === "grandmaster"
+          ? 1.5
+          : difficulty === "master"
+            ? 1.25
+            : difficulty === "tactician"
+              ? 1.05
+              : 0.9;
 
   const base = won ? 500 : draw ? 250 : 80;
   const marginPoints = Math.max(-150, margin * 12);

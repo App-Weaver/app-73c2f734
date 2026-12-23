@@ -7,7 +7,9 @@ export interface OnlineRoomState {
   board: Board;
   turn: Disc;
   blackName: string;
+  blackElo: number;
   whiteName: string | null;
+  whiteElo: number | null;
   status: RoomStatus;
   lastMoveIndex: number | null;
   lastFlips: number[];

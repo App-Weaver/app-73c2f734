@@ -4,8 +4,10 @@ import { getServerSession, getSessionUserIds } from "@/lib/auth/server";
 import { getSql } from "@/lib/db";
 import {
   BLACK,
+  DEFAULT_PLAYER_ELO,
   WHITE,
   applyMove,
+  clampElo,
   createInitialBoard,
   getLegalMoves,
   type Disc,
@@ -33,8 +35,10 @@ interface RoomRow {
   turn: number;
   black_player_key: string;
   black_name: string;
+  black_elo: number | null;
   white_player_key: string | null;
   white_name: string | null;
+  white_elo: number | null;
   status: string;
   last_move_index: number | null;
   last_flips: string;
@@ -54,7 +58,12 @@ function formatRoom(row: RoomRow, callerKeys: string[]) {
     board: decodeBoard(String(row.board)),
     turn: Number(row.turn) === WHITE ? WHITE : BLACK,
     blackName: String(row.black_name),
+    blackElo: clampElo(Number(row.black_elo ?? DEFAULT_PLAYER_ELO)),
     whiteName: row.white_name ? String(row.white_name) : null,
+    whiteElo:
+      row.white_elo !== null && row.white_elo !== undefined
+        ? clampElo(Number(row.white_elo))
+        : null,
     status: row.status as "waiting" | "playing" | "finished",
     lastMoveIndex:
       row.last_move_index !== null && row.last_move_index !== undefined
@@ -73,10 +82,15 @@ async function resolveCallerIdentity(
   sql: NonNullable<ReturnType<typeof getSql>>,
   guestIdRaw: unknown,
   displayNameRaw: unknown,
-): Promise<{ primaryKey: string | null; allKeys: string[]; name: string }> {
+  eloRaw?: unknown,
+): Promise<{ primaryKey: string | null; allKeys: string[]; name: string; elo: number }> {
   const session = await getServerSession();
   const guestId = sanitizeGuestId(guestIdRaw);
   const allKeys: string[] = [];
+  const clientElo =
+    eloRaw !== undefined && Number.isFinite(Number(eloRaw))
+      ? clampElo(Number(eloRaw))
+      : DEFAULT_PLAYER_ELO;
 
   if (session) {
     const userIds = getSessionUserIds(session);
@@ -84,7 +98,7 @@ async function resolveCallerIdentity(
     if (guestId) allKeys.push(`guest:${guestId}`);
 
     const rows = await sql`
-      SELECT display_name
+      SELECT display_name, elo
       FROM othello_profiles
       WHERE user_id = ANY(${userIds})
       ORDER BY updated_at DESC
@@ -94,13 +108,17 @@ async function resolveCallerIdentity(
       rows[0] && typeof rows[0].display_name === "string"
         ? sanitizeDisplayName(rows[0].display_name)
         : null;
+    const elo =
+      rows[0] && (typeof rows[0].elo === "number" || typeof rows[0].elo === "string")
+        ? clampElo(Number(rows[0].elo))
+        : clientElo;
     const name =
       saved ??
       sanitizeDisplayName(displayNameRaw) ??
       sanitizeDisplayName(session.user.name) ??
       sanitizeDisplayName(session.user.email?.split("@")[0]) ??
       "Player";
-    return { primaryKey: `user:${session.user.id}`, allKeys, name };
+    return { primaryKey: `user:${session.user.id}`, allKeys, name, elo };
   }
 
   if (guestId) {
@@ -109,10 +127,11 @@ async function resolveCallerIdentity(
       primaryKey: key,
       allKeys: [key],
       name: sanitizeDisplayName(displayNameRaw) ?? "Player 2",
+      elo: clientElo,
     };
   }
 
-  return { primaryKey: null, allKeys: [], name: "Player" };
+  return { primaryKey: null, allKeys: [], name: "Player", elo: clientElo };
 }
 
 export async function GET(
@@ -140,8 +159,8 @@ export async function GET(
 
     const rows = (await sql`
       SELECT
-        code, board, turn, black_player_key, black_name,
-        white_player_key, white_name, status, last_move_index,
+        code, board, turn, black_player_key, black_name, black_elo,
+        white_player_key, white_name, white_elo, status, last_move_index,
         last_flips, move_count, last_pass_notice, rematch_black, rematch_white
       FROM othello_rooms
       WHERE code = ${code}
@@ -183,6 +202,7 @@ export async function POST(
     action?: unknown;
     guestId?: unknown;
     displayName?: unknown;
+    elo?: unknown;
     index?: unknown;
   } | null;
 
@@ -190,15 +210,15 @@ export async function POST(
 
   try {
     await ensureOthelloSchema(sql);
-    const caller = await resolveCallerIdentity(sql, body?.guestId, body?.displayName);
+    const caller = await resolveCallerIdentity(sql, body?.guestId, body?.displayName, body?.elo);
     if (!caller.primaryKey) {
       return NextResponse.json({ error: "Missing player identifier." }, { status: 400 });
     }
 
     const rows = (await sql`
       SELECT
-        code, board, turn, black_player_key, black_name,
-        white_player_key, white_name, status, last_move_index,
+        code, board, turn, black_player_key, black_name, black_elo,
+        white_player_key, white_name, white_elo, status, last_move_index,
         last_flips, move_count, last_pass_notice, rematch_black, rematch_white
       FROM othello_rooms
       WHERE code = ${code}
@@ -231,10 +251,13 @@ export async function POST(
 
       // 50/50 coin flip to randomize who goes first (Black moves first in Othello)
       const hostGoesFirst = randomInt(0, 2) === 0;
+      const hostElo = clampElo(Number(room.black_elo ?? DEFAULT_PLAYER_ELO));
       const finalBlackKey = hostGoesFirst ? room.black_player_key : caller.primaryKey;
       const finalBlackName = hostGoesFirst ? room.black_name : caller.name;
+      const finalBlackElo = hostGoesFirst ? hostElo : caller.elo;
       const finalWhiteKey = hostGoesFirst ? caller.primaryKey : room.black_player_key;
       const finalWhiteName = hostGoesFirst ? caller.name : room.black_name;
+      const finalWhiteElo = hostGoesFirst ? caller.elo : hostElo;
       const coinFlipNotice = `Coin flip: ${finalBlackName} goes first (Black)!`;
 
       const updated = (await sql`
@@ -242,16 +265,18 @@ export async function POST(
         SET
           black_player_key = ${finalBlackKey},
           black_name = ${finalBlackName},
+          black_elo = ${finalBlackElo},
           white_player_key = ${finalWhiteKey},
           white_name = ${finalWhiteName},
+          white_elo = ${finalWhiteElo},
           status = 'playing',
           last_pass_notice = ${coinFlipNotice},
           updated_at = NOW()
         WHERE code = ${code}
           AND white_player_key IS NULL
         RETURNING
-          code, board, turn, black_player_key, black_name,
-          white_player_key, white_name, status, last_move_index,
+          code, board, turn, black_player_key, black_name, black_elo,
+          white_player_key, white_name, white_elo, status, last_move_index,
           last_flips, move_count, last_pass_notice, rematch_black, rematch_white
       `) as unknown as RoomRow[];
 
@@ -366,6 +391,8 @@ export async function POST(
       if (nextBlackVote && nextWhiteVote) {
         // Both players confirmed — reset board and swap Black/White so the other player opens!
         const fresh = encodeBoard(createInitialBoard());
+        const prevBlackElo = clampElo(Number(room.black_elo ?? DEFAULT_PLAYER_ELO));
+        const prevWhiteElo = clampElo(Number(room.white_elo ?? DEFAULT_PLAYER_ELO));
         const updated = (await sql`
           UPDATE othello_rooms
           SET
@@ -373,8 +400,10 @@ export async function POST(
             turn = ${BLACK},
             black_player_key = ${room.white_player_key},
             black_name = ${room.white_name || "Player 2"},
+            black_elo = ${prevWhiteElo},
             white_player_key = ${room.black_player_key},
             white_name = ${room.black_name},
+            white_elo = ${prevBlackElo},
             status = 'playing',
             last_move_index = NULL,
             last_flips = '',
@@ -386,8 +415,8 @@ export async function POST(
           WHERE code = ${code}
             AND status = 'finished'
           RETURNING
-            code, board, turn, black_player_key, black_name,
-            white_player_key, white_name, status, last_move_index,
+            code, board, turn, black_player_key, black_name, black_elo,
+            white_player_key, white_name, white_elo, status, last_move_index,
             last_flips, move_count, last_pass_notice, rematch_black, rematch_white
         `) as unknown as RoomRow[];
 

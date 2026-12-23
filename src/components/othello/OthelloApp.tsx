@@ -12,19 +12,26 @@ import {
 import {
   BLACK,
   CORNERS,
+  CUSTOM_ELO_MAX,
+  CUSTOM_ELO_MIN,
+  DEFAULT_PLAYER_ELO,
   DIFFICULTIES,
   DIFFICULTY_LABELS,
   WHITE,
   X_SQUARES,
   applyMove,
+  calculateEloDelta,
   calculateMatchScore,
   chooseAiMove,
+  clampElo,
   coordLabel,
   countCorners,
   countDiscs,
   createInitialBoard,
   diagnoseMatch,
   generateDailyBoard,
+  getCpuElo,
+  getEloTierLabel,
   getLegalMoves,
   hashStringToSeed,
   randomStartingDisc,
@@ -106,6 +113,12 @@ export function OthelloApp() {
   const [matchKey, setMatchKey] = useState<string>(() => `m-${Date.now()}`);
 
   const [meta, setMeta] = useState<MetaProgress>(() => getDefaultMeta());
+  const [eloChange, setEloChange] = useState<{
+    before: number;
+    after: number;
+    delta: number;
+  } | null>(null);
+  const [pendingCustomElo, setPendingCustomElo] = useState<number | null>(null);
   const [nextMilestone, setNextMilestone] = useState<{
     milestone: MilestoneStatus;
     justUnlocked: boolean;
@@ -153,6 +166,20 @@ export function OthelloApp() {
       // Ignore history API restrictions in embedded sandboxes
     }
   }, []);
+
+  const persistSignedInElo = useCallback(
+    (newElo: number) => {
+      if (!profile.signedIn) return;
+      void fetch("/api/profile", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ elo: newElo }),
+      }).catch(() => {
+        // Local Elo already saved
+      });
+    },
+    [profile.signedIn],
+  );
 
   const showToast = useCallback((msg: string, duration = 2000) => {
     setToast(msg);
@@ -240,12 +267,32 @@ export function OthelloApp() {
           myDiscs > oppDiscs ? "win" : myDiscs === oppDiscs ? "draw" : "loss",
         );
         triggerHaptic(myDiscs > oppDiscs ? [20, 40, 20, 40, 35] : [30, 30]);
+        if (nextRoom.myColor !== 0) {
+          const oppElo =
+            nextRoom.myColor === BLACK
+              ? nextRoom.whiteElo ?? DEFAULT_PLAYER_ELO
+              : nextRoom.blackElo ?? DEFAULT_PLAYER_ELO;
+          const outcome: 1 | 0.5 | 0 =
+            myDiscs > oppDiscs ? 1 : myDiscs === oppDiscs ? 0.5 : 0;
+          setMeta((prev) => {
+            const { newElo, delta } = calculateEloDelta(prev.elo, oppElo, outcome);
+            const updated: MetaProgress = {
+              ...prev,
+              elo: newElo,
+              peakElo: Math.max(prev.peakElo, newElo),
+            };
+            saveMetaProgress(updated);
+            setEloChange({ before: prev.elo, after: newElo, delta });
+            persistSignedInElo(newElo);
+            return updated;
+          });
+        }
         setTimeout(() => setShowEndModal(true), 320);
       } else if (nextRoom.status !== "finished") {
         setGameOver(false);
       }
     },
-    [meta.muted, showToast],
+    [meta.muted, persistSignedInElo, showToast],
   );
 
   const handleCreateOnlineRoom = useCallback(
@@ -265,6 +312,7 @@ export function OthelloApp() {
           body: JSON.stringify({
             guestId: profile.signedIn ? undefined : activeGuest.anonId,
             displayName: nameOverride || (profile.signedIn ? profile.displayName : activeGuest.displayName),
+            elo: meta.elo,
           }),
         });
         const data = (await res.json().catch(() => null)) as {
@@ -291,7 +339,7 @@ export function OthelloApp() {
         setOnlineBusy(false);
       }
     },
-    [applyIncomingOnlineRoom, guest, profile.displayName, profile.signedIn, showToast, syncRoomUrl],
+    [applyIncomingOnlineRoom, guest, meta.elo, profile.displayName, profile.signedIn, showToast, syncRoomUrl],
   );
 
   const handleJoinOnlineRoom = useCallback(
@@ -314,6 +362,7 @@ export function OthelloApp() {
             action: "join",
             guestId: profile.signedIn ? undefined : activeGuest.anonId,
             displayName: nameOverride || (profile.signedIn ? profile.displayName : activeGuest.displayName),
+            elo: meta.elo,
           }),
         });
         const data = (await res.json().catch(() => null)) as {
@@ -349,7 +398,7 @@ export function OthelloApp() {
         setOnlineBusy(false);
       }
     },
-    [applyIncomingOnlineRoom, guest, profile.displayName, profile.signedIn, showToast, syncRoomUrl],
+    [applyIncomingOnlineRoom, guest, meta.elo, profile.displayName, profile.signedIn, showToast, syncRoomUrl],
   );
 
   // Hydrate client-side meta, guest identity, Hub bridge, profile, and ?room= deep link
@@ -383,7 +432,7 @@ export function OthelloApp() {
           data: {
             signedIn?: boolean;
             authConfigured?: boolean;
-            user?: { displayName?: string } | null;
+            user?: { displayName?: string; elo?: number } | null;
           } | null,
         ) => {
           if (!active || !data) return;
@@ -393,6 +442,18 @@ export function OthelloApp() {
             authConfigured: Boolean(data.authConfigured),
             displayName: data.user?.displayName || "",
           });
+          if (data.signedIn && typeof data.user?.elo === "number") {
+            const serverElo = clampElo(data.user.elo);
+            setMeta((prev) => {
+              const updated = {
+                ...prev,
+                elo: serverElo,
+                peakElo: Math.max(prev.peakElo, serverElo),
+              };
+              saveMetaProgress(updated);
+              return updated;
+            });
+          }
         },
       )
       .catch(() => {
@@ -432,6 +493,8 @@ export function OthelloApp() {
         confirmDiffTimerRef.current = null;
       }
       setConfirmDifficultyChange(false);
+      setPendingCustomElo(null);
+      setEloChange(null);
       const nextBoard =
         nextMode === "daily" ? generateDailyBoard(activeDateKey).board : createInitialBoard();
       const nextHumanDisc: Disc =
@@ -577,6 +640,11 @@ export function OthelloApp() {
     return max;
   }, [history, humanDisc]);
 
+  const activeCpuElo = useMemo(
+    () => getCpuElo(mode === "daily" ? "master" : difficulty, meta.customCpuElo),
+    [difficulty, meta.customCpuElo, mode],
+  );
+
   const matchScore = useMemo(
     () =>
       calculateMatchScore({
@@ -586,8 +654,9 @@ export function OthelloApp() {
         maxFlip: maxPlayerFlip,
         difficulty: mode === "daily" ? "master" : difficulty,
         mode,
+        customElo: meta.customCpuElo,
       }),
-    [playerDiscs, cpuDiscs, playerCorners, maxPlayerFlip, difficulty, mode],
+    [playerDiscs, cpuDiscs, playerCorners, maxPlayerFlip, difficulty, mode, meta.customCpuElo],
   );
 
   const diagnosis = useMemo(
@@ -632,6 +701,7 @@ export function OthelloApp() {
         maxFlip: finalMaxFlip,
         difficulty: params.activeMode === "daily" ? "master" : params.activeDiff,
         mode: params.activeMode,
+        customElo: meta.customCpuElo,
       });
 
       const resolvedName = (params.nameOverride ?? activeDisplayName).trim();
@@ -673,7 +743,7 @@ export function OthelloApp() {
         setSubmittingScore(false);
       }
     },
-    [activeDisplayName, guest.anonId, humanDisc, profile.signedIn],
+    [activeDisplayName, guest.anonId, humanDisc, meta.customCpuElo, profile.signedIn],
   );
 
   // Finalize game when neither player has a legal move
@@ -708,27 +778,35 @@ export function OthelloApp() {
       triggerHaptic(won ? [20, 40, 20, 40, 35] : [30, 30]);
 
       if (mode !== "local2p" && mode !== "online") {
+        const effectiveDiff: Difficulty = mode === "daily" ? "master" : difficulty;
+        const oppElo = getCpuElo(effectiveDiff, meta.customCpuElo);
+        const outcome: 1 | 0.5 | 0 = won ? 1 : draw ? 0.5 : 0;
         const finalScore = calculateMatchScore({
           playerDiscs: finalPlayerDiscs,
           aiDiscs: finalAiDiscs,
           corners: finalCorners,
           maxFlip: finalMaxFlip,
-          difficulty: mode === "daily" ? "master" : difficulty,
+          difficulty: effectiveDiff,
           mode,
+          customElo: meta.customCpuElo,
         });
 
         setMeta((prev) => {
           const wasGmUnlocked = isGrandmasterUnlocked(prev);
+          const { newElo, delta } = calculateEloDelta(prev.elo, oppElo, outcome);
           const updated = recordMatchIntoMeta(prev, {
             won,
-            difficulty: mode === "daily" ? "master" : difficulty,
+            difficulty: effectiveDiff,
             isDaily: mode === "daily",
             dateKey,
             corners: finalCorners,
             maxFlip: finalMaxFlip,
             score: finalScore,
+            newElo,
           });
           saveMetaProgress(updated);
+          setEloChange({ before: prev.elo, after: newElo, delta });
+          persistSignedInElo(newElo);
           setNextMilestone(getClosestNextMilestone(prev, updated));
           if (!wasGmUnlocked && isGrandmasterUnlocked(updated)) {
             showToast("Grandmaster difficulty unlocked!", 3200);
@@ -773,8 +851,10 @@ export function OthelloApp() {
       guest.displayName,
       humanDisc,
       matchStartMs,
+      meta.customCpuElo,
       meta.muted,
       mode,
+      persistSignedInElo,
       profile.signedIn,
       showToast,
       submitScoreToServer,
@@ -887,14 +967,24 @@ export function OthelloApp() {
     if (!aiThinking) return;
 
     const effectiveDifficulty: Difficulty = mode === "daily" ? "master" : difficulty;
-    const delayMs = effectiveDifficulty === "grandmaster" ? 360 : 300;
+    const delayMs =
+      effectiveDifficulty === "grandmaster" ||
+      (effectiveDifficulty === "custom" && meta.customCpuElo >= 1900)
+        ? 360
+        : 300;
 
     aiTimerRef.current = setTimeout(() => {
       const seed =
         mode === "daily"
           ? hashStringToSeed(`${dateKey}:ply:${history.length}`)
           : undefined;
-      const move = chooseAiMove(board, aiDisc, effectiveDifficulty, seed);
+      const move = chooseAiMove(
+        board,
+        aiDisc,
+        effectiveDifficulty,
+        seed,
+        effectiveDifficulty === "custom" ? meta.customCpuElo : undefined,
+      );
       if (move) {
         commitMove(move.index, aiDisc, board, history);
       }
@@ -906,7 +996,7 @@ export function OthelloApp() {
         aiTimerRef.current = null;
       }
     };
-  }, [aiDisc, aiThinking, board, commitMove, dateKey, difficulty, history, mode]);
+  }, [aiDisc, aiThinking, board, commitMove, dateKey, difficulty, history, meta.customCpuElo, mode]);
 
   const handleOnlineMove = useCallback(
     async (index: number) => {
@@ -1120,11 +1210,43 @@ export function OthelloApp() {
   const grandmasterUnlocked = isGrandmasterUnlocked(meta);
   const availableDifficulties: readonly Difficulty[] = grandmasterUnlocked
     ? DIFFICULTIES
-    : (["casual", "tactician", "master"] as const);
+    : (["casual", "tactician", "master", "custom"] as const);
   const currentDiffIndex = Math.max(0, availableDifficulties.indexOf(difficulty));
   const nextDifficulty: Difficulty =
     availableDifficulties[(currentDiffIndex + 1) % availableDifficulties.length];
   const hasHumanMoved = history.some((m) => m.player === humanDisc);
+  const displayedCustomElo = pendingCustomElo ?? meta.customCpuElo;
+
+  const handleAdjustCustomElo = useCallback(
+    (nextVal: number) => {
+      const clamped = clampElo(nextVal, CUSTOM_ELO_MIN, CUSTOM_ELO_MAX);
+      if (mode === "classic" && !gameOver && hasHumanMoved) {
+        setPendingCustomElo(clamped);
+        return;
+      }
+      setPendingCustomElo(null);
+      setMeta((prev) => {
+        const updated = { ...prev, customCpuElo: clamped };
+        saveMetaProgress(updated);
+        return updated;
+      });
+    },
+    [gameOver, hasHumanMoved, mode],
+  );
+
+  const handleApplyPendingCustomElo = useCallback(() => {
+    if (pendingCustomElo === null) return;
+    const clamped = clampElo(pendingCustomElo, CUSTOM_ELO_MIN, CUSTOM_ELO_MAX);
+    setMeta((prev) => {
+      const updated = { ...prev, customCpuElo: clamped };
+      saveMetaProgress(updated);
+      return updated;
+    });
+    setPendingCustomElo(null);
+    triggerHaptic(10);
+    startMatch("classic", "custom", dateKey);
+    showToast(`Custom CPU set to ${clamped} Elo`, 2000);
+  }, [dateKey, pendingCustomElo, showToast, startMatch]);
 
   const handleCycleDifficulty = useCallback(() => {
     const needsConfirm = mode === "classic" && !gameOver && hasHumanMoved;
@@ -1150,8 +1272,8 @@ export function OthelloApp() {
     setConfirmDifficultyChange(false);
     triggerHaptic(10);
     startMatch("classic", nextDifficulty, dateKey);
-    if (!grandmasterUnlocked && difficulty === "master" && nextDifficulty === "casual") {
-      showToast("Casual CPU — beat Master to unlock Grandmaster!", 2800);
+    if (!grandmasterUnlocked && difficulty === "master" && nextDifficulty === "custom") {
+      showToast("Custom Elo CPU — beat Master to unlock Grandmaster!", 2800);
     }
   }, [
     confirmDifficultyChange,
@@ -1226,9 +1348,17 @@ export function OthelloApp() {
             <span className="h-4 w-4 rounded-full bg-gradient-to-r from-slate-950 from-50% to-stone-100 to-50% ring-1 ring-amber-300/60" />
           </span>
           <div>
-            <h1 className="text-base font-bold leading-none tracking-tight text-white">
-              Othello
-            </h1>
+            <div className="flex items-center gap-1.5">
+              <h1 className="text-base font-bold leading-none tracking-tight text-white">
+                Othello
+              </h1>
+              <span
+                title={`Your Elo rating (Peak: ${meta.peakElo})`}
+                className="rounded-md border border-amber-300/25 bg-amber-400/10 px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-amber-200"
+              >
+                {meta.elo} Elo
+              </span>
+            </div>
             <p className="mt-0.5 text-[11px] text-emerald-200/70">
               {mode === "daily"
                 ? `Daily • ${formatReadableDate(dateKey)}`
@@ -1238,7 +1368,7 @@ export function OthelloApp() {
                     ? onlineRoom
                       ? `Online • Room ${onlineRoom.code}`
                       : "Online 2-Player"
-                    : `vs ${DIFFICULTY_LABELS[difficulty]} CPU`}
+                    : `vs ${DIFFICULTY_LABELS[difficulty]} CPU (${activeCpuElo})`}
             </p>
           </div>
         </div>
@@ -1316,6 +1446,13 @@ export function OthelloApp() {
                         : "CPU"}
                 </span>
               </div>
+              {mode !== "local2p" && (
+                <div className="mt-0.5 font-mono text-[10px] leading-none text-amber-200/70">
+                  {mode === "online" && onlineRoom
+                    ? `${onlineRoom.blackElo} Elo`
+                    : `${humanDisc === BLACK ? meta.elo : activeCpuElo} Elo`}
+                </div>
+              )}
             </div>
           </div>
 
@@ -1398,6 +1535,15 @@ export function OthelloApp() {
                   {counts.white}
                 </span>
               </div>
+              {mode !== "local2p" && (
+                <div className="mt-0.5 font-mono text-[10px] leading-none text-amber-200/70">
+                  {mode === "online" && onlineRoom
+                    ? onlineRoom.whiteElo
+                      ? `${onlineRoom.whiteElo} Elo`
+                      : "—"
+                    : `${humanDisc === WHITE ? meta.elo : activeCpuElo} Elo`}
+                </div>
+              )}
             </div>
             <span className="h-5 w-5 rounded-full border border-white bg-gradient-to-br from-white to-stone-300 shadow" />
           </div>
@@ -1502,72 +1648,143 @@ export function OthelloApp() {
           ))}
         </div>
 
-        {/* Single Guarded CPU Difficulty Cycle Button (Casual -> Tactician -> Master -> Grandmaster -> Casual) */}
+        {/* Single Guarded CPU Difficulty Cycle Button + Custom Elo Control */}
         {mode === "classic" && (
-          <button
-            type="button"
-            onClick={handleCycleDifficulty}
-            aria-label={
-              confirmDifficultyChange
-                ? `Confirm changing CPU difficulty to ${DIFFICULTY_LABELS[nextDifficulty]}`
-                : `CPU difficulty ${DIFFICULTY_LABELS[difficulty]}. Press to switch to ${DIFFICULTY_LABELS[nextDifficulty]}.`
-            }
-            className={`flex min-h-[44px] w-full items-center justify-between gap-2 rounded-2xl border px-3.5 py-2 text-xs font-semibold transition-all active:scale-[0.98] ${
-              confirmDifficultyChange
-                ? "border-amber-400/70 bg-amber-400/20 text-amber-100 shadow-lg shadow-amber-950/40 ring-1 ring-amber-300/50"
-                : "border-amber-300/20 bg-black/35 text-amber-100 hover:border-amber-300/35 hover:bg-black/45"
-            }`}
-          >
-            <span className="flex min-w-0 items-center gap-2.5">
-              <span className="text-[11px] font-medium uppercase tracking-wider text-amber-200/65">
-                CPU
-              </span>
-              <span className="truncate text-sm font-bold text-white">
-                {DIFFICULTY_LABELS[difficulty]}
-              </span>
-              <span
-                aria-hidden="true"
-                className="flex items-center gap-1"
-                title={
-                  grandmasterUnlocked
-                    ? "All 4 difficulty tiers unlocked"
-                    : "Beat Master to unlock Grandmaster"
-                }
-              >
-                {DIFFICULTIES.map((level, idx) => {
-                  const locked = level === "grandmaster" && !grandmasterUnlocked;
-                  const active = idx <= currentDiffIndex;
-                  return locked ? (
-                    <span
-                      key={level}
-                      className="ml-0.5 text-[10px] leading-none text-amber-200/50"
-                    >
-                      🔒
-                    </span>
-                  ) : (
-                    <span
-                      key={level}
-                      className={`h-1.5 w-1.5 rounded-full transition-colors ${
-                        active ? "bg-amber-400" : "bg-white/20"
-                      }`}
-                    />
-                  );
-                })}
-              </span>
-            </span>
-
-            <span
-              className={`shrink-0 rounded-xl px-2.5 py-1 text-[11px] font-bold transition-colors ${
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={handleCycleDifficulty}
+              aria-label={
                 confirmDifficultyChange
-                  ? "bg-amber-400 text-slate-950"
-                  : "bg-white/10 text-amber-200"
+                  ? `Confirm changing CPU difficulty to ${DIFFICULTY_LABELS[nextDifficulty]}`
+                  : `CPU difficulty ${DIFFICULTY_LABELS[difficulty]} (${activeCpuElo} Elo). Press to switch to ${DIFFICULTY_LABELS[nextDifficulty]}.`
+              }
+              className={`flex min-h-[44px] w-full items-center justify-between gap-2 rounded-2xl border px-3.5 py-2 text-xs font-semibold transition-all active:scale-[0.98] ${
+                confirmDifficultyChange
+                  ? "border-amber-400/70 bg-amber-400/20 text-amber-100 shadow-lg shadow-amber-950/40 ring-1 ring-amber-300/50"
+                  : "border-amber-300/20 bg-black/35 text-amber-100 hover:border-amber-300/35 hover:bg-black/45"
               }`}
             >
-              {confirmDifficultyChange
-                ? `Confirm → ${DIFFICULTY_LABELS[nextDifficulty]}`
-                : `Next: ${DIFFICULTY_LABELS[nextDifficulty]} ↻`}
-            </span>
-          </button>
+              <span className="flex min-w-0 items-center gap-2">
+                <span className="text-[11px] font-medium uppercase tracking-wider text-amber-200/65">
+                  CPU
+                </span>
+                <span className="truncate text-sm font-bold text-white">
+                  {DIFFICULTY_LABELS[difficulty]}
+                </span>
+                <span className="rounded-md bg-white/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-200">
+                  {activeCpuElo}
+                </span>
+                <span
+                  aria-hidden="true"
+                  className="hidden items-center gap-1 sm:flex"
+                  title={
+                    grandmasterUnlocked
+                      ? "All difficulty tiers unlocked"
+                      : "Beat Master to unlock Grandmaster"
+                  }
+                >
+                  {(["casual", "tactician", "master", "grandmaster"] as const).map((level, idx) => {
+                    const locked = level === "grandmaster" && !grandmasterUnlocked;
+                    const active =
+                      difficulty === "custom"
+                        ? false
+                        : idx <=
+                          (["casual", "tactician", "master", "grandmaster"] as const).indexOf(
+                            difficulty,
+                          );
+                    return locked ? (
+                      <span
+                        key={level}
+                        className="ml-0.5 text-[10px] leading-none text-amber-200/50"
+                      >
+                        🔒
+                      </span>
+                    ) : (
+                      <span
+                        key={level}
+                        className={`h-1.5 w-1.5 rounded-full transition-colors ${
+                          active ? "bg-amber-400" : "bg-white/20"
+                        }`}
+                      />
+                    );
+                  })}
+                </span>
+              </span>
+
+              <span
+                className={`shrink-0 rounded-xl px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                  confirmDifficultyChange
+                    ? "bg-amber-400 text-slate-950"
+                    : "bg-white/10 text-amber-200"
+                }`}
+              >
+                {confirmDifficultyChange
+                  ? `Confirm → ${DIFFICULTY_LABELS[nextDifficulty]}`
+                  : `Next: ${DIFFICULTY_LABELS[nextDifficulty]} ↻`}
+              </span>
+            </button>
+
+            {difficulty === "custom" && (
+              <div className="rounded-2xl border border-amber-300/20 bg-black/35 px-3.5 py-2.5">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-amber-100">
+                    Custom CPU Elo{" "}
+                    <span className="ml-1 rounded-md bg-amber-400/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
+                      {getEloTierLabel(displayedCustomElo)}
+                    </span>
+                  </span>
+                  <span className="font-mono text-sm font-bold text-white">
+                    {displayedCustomElo} Elo
+                  </span>
+                </div>
+                <div className="mt-2 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleAdjustCustomElo(displayedCustomElo - 50)}
+                    disabled={displayedCustomElo <= CUSTOM_ELO_MIN}
+                    aria-label="Decrease custom CPU Elo by 50"
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-white/5 font-mono text-xs font-bold text-white transition hover:bg-white/10 active:scale-95 disabled:opacity-35"
+                  >
+                    −
+                  </button>
+                  <input
+                    type="range"
+                    min={CUSTOM_ELO_MIN}
+                    max={CUSTOM_ELO_MAX}
+                    step={50}
+                    value={displayedCustomElo}
+                    aria-label="Custom CPU Elo rating"
+                    onChange={(e) => handleAdjustCustomElo(Number(e.target.value))}
+                    className="h-2 flex-1 cursor-pointer accent-amber-400"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleAdjustCustomElo(displayedCustomElo + 50)}
+                    disabled={displayedCustomElo >= CUSTOM_ELO_MAX}
+                    aria-label="Increase custom CPU Elo by 50"
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-white/5 font-mono text-xs font-bold text-white transition hover:bg-white/10 active:scale-95 disabled:opacity-35"
+                  >
+                    +
+                  </button>
+                </div>
+                {pendingCustomElo !== null && pendingCustomElo !== meta.customCpuElo && (
+                  <div className="mt-2 flex items-center justify-between gap-2 text-[11px]">
+                    <span className="text-amber-200/80">
+                      Applying restarts your active match
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleApplyPendingCustomElo}
+                      className="min-h-[34px] shrink-0 rounded-xl bg-amber-400 px-3 text-xs font-bold text-slate-950 transition hover:bg-amber-300 active:scale-95"
+                    >
+                      Apply {pendingCustomElo} Elo
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         )}
 
         {/* Tactical Action Row */}
@@ -1619,6 +1836,8 @@ export function OthelloApp() {
         <EndMatchModal
           mode={mode}
           difficulty={difficulty}
+          cpuElo={activeCpuElo}
+          eloChange={eloChange}
           humanDisc={humanDisc}
           dateKey={dateKey}
           board={board}

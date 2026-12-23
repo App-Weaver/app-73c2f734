@@ -2,7 +2,7 @@ import { randomInt } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { getServerSession, getSessionUserIds } from "@/lib/auth/server";
 import { getSql } from "@/lib/db";
-import { BLACK, createInitialBoard } from "@/lib/othello/engine";
+import { BLACK, DEFAULT_PLAYER_ELO, clampElo, createInitialBoard } from "@/lib/othello/engine";
 import { encodeBoard } from "@/lib/othello/room";
 import { ensureOthelloSchema, sanitizeDisplayName, sanitizeGuestId } from "@/lib/schema";
 
@@ -28,6 +28,7 @@ export async function POST(req: NextRequest) {
   const body = (await req.json().catch(() => null)) as {
     guestId?: unknown;
     displayName?: unknown;
+    elo?: unknown;
   } | null;
 
   const session = await getServerSession();
@@ -35,12 +36,16 @@ export async function POST(req: NextRequest) {
 
   let playerKey: string;
   let playerName: string;
+  let playerElo =
+    body?.elo !== undefined && Number.isFinite(Number(body.elo))
+      ? clampElo(Number(body.elo))
+      : DEFAULT_PLAYER_ELO;
 
   if (session) {
     playerKey = `user:${session.user.id}`;
     const userIds = getSessionUserIds(session);
     const rows = await sql`
-      SELECT display_name
+      SELECT display_name, elo
       FROM othello_profiles
       WHERE user_id = ANY(${userIds})
       ORDER BY updated_at DESC
@@ -50,6 +55,9 @@ export async function POST(req: NextRequest) {
       rows[0] && typeof rows[0].display_name === "string"
         ? sanitizeDisplayName(rows[0].display_name)
         : null;
+    if (rows[0] && (typeof rows[0].elo === "number" || typeof rows[0].elo === "string")) {
+      playerElo = clampElo(Number(rows[0].elo));
+    }
     playerName =
       saved ??
       sanitizeDisplayName(body?.displayName) ??
@@ -74,13 +82,13 @@ export async function POST(req: NextRequest) {
     try {
       const inserted = await sql`
         INSERT INTO othello_rooms (
-          code, board, turn, black_player_key, black_name, status, move_count
+          code, board, turn, black_player_key, black_name, black_elo, status, move_count
         )
         VALUES (
-          ${code}, ${encoded}, ${BLACK}, ${playerKey}, ${playerName}, 'waiting', 0
+          ${code}, ${encoded}, ${BLACK}, ${playerKey}, ${playerName}, ${playerElo}, 'waiting', 0
         )
         ON CONFLICT (code) DO NOTHING
-        RETURNING code, board, turn, black_name, white_name, status, last_move_index, last_flips, move_count, last_pass_notice, rematch_black, rematch_white
+        RETURNING code, board, turn, black_name, black_elo, white_name, white_elo, status, last_move_index, last_flips, move_count, last_pass_notice, rematch_black, rematch_white
       `;
 
       if (inserted[0]) {
@@ -91,7 +99,9 @@ export async function POST(req: NextRequest) {
               board: initialBoard,
               turn: BLACK,
               blackName: String(inserted[0].black_name),
+              blackElo: clampElo(Number(inserted[0].black_elo ?? DEFAULT_PLAYER_ELO)),
               whiteName: null,
+              whiteElo: null,
               status: "waiting" as const,
               lastMoveIndex: null,
               lastFlips: [] as number[],

@@ -32,8 +32,14 @@ export async function ensureOthelloSchema(
       CREATE TABLE IF NOT EXISTS othello_profiles (
         user_id TEXT PRIMARY KEY,
         display_name TEXT NOT NULL,
+        elo INTEGER NOT NULL DEFAULT 1200,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
+    `;
+
+    await sql`
+      ALTER TABLE othello_profiles
+      ADD COLUMN IF NOT EXISTS elo INTEGER NOT NULL DEFAULT 1200
     `;
 
     await sql`
@@ -98,8 +104,10 @@ export async function ensureOthelloSchema(
         turn SMALLINT NOT NULL DEFAULT 1,
         black_player_key TEXT NOT NULL,
         black_name TEXT NOT NULL,
+        black_elo INTEGER NOT NULL DEFAULT 1200,
         white_player_key TEXT,
         white_name TEXT,
+        white_elo INTEGER,
         status TEXT NOT NULL DEFAULT 'waiting',
         last_move_index SMALLINT,
         last_flips TEXT NOT NULL DEFAULT '',
@@ -110,6 +118,16 @@ export async function ensureOthelloSchema(
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
+    `;
+
+    await sql`
+      ALTER TABLE othello_rooms
+      ADD COLUMN IF NOT EXISTS black_elo INTEGER NOT NULL DEFAULT 1200
+    `;
+
+    await sql`
+      ALTER TABLE othello_rooms
+      ADD COLUMN IF NOT EXISTS white_elo INTEGER
     `;
 
     await sql`
