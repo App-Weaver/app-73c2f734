@@ -39,6 +39,7 @@ import {
   buildShareText,
   getClosestNextMilestone,
   getDefaultMeta,
+  isGrandmasterUnlocked,
   isThemeUnlocked,
   loadGuestIdentity,
   loadMetaProgress,
@@ -81,7 +82,8 @@ interface Snapshot {
 export function OthelloApp() {
   const [dateKey, setDateKey] = useState<string>(() => getLocalDateKey());
   const [mode, setMode] = useState<GameMode>("classic");
-  const [difficulty, setDifficulty] = useState<Difficulty>("medium");
+  const [difficulty, setDifficulty] = useState<Difficulty>("tactician");
+  const [confirmDifficultyChange, setConfirmDifficultyChange] = useState(false);
   const [humanDisc, setHumanDisc] = useState<Disc>(BLACK);
   const aiDisc: Disc = humanDisc === BLACK ? WHITE : BLACK;
 
@@ -132,6 +134,7 @@ export function OthelloApp() {
   const [rematchPending, setRematchPending] = useState(false);
 
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const confirmDiffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const aiTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bridgeRef = useRef<ReturnType<typeof createHubBridge> | null>(null);
   const streakRef = useRef(0);
@@ -402,6 +405,7 @@ export function OthelloApp() {
       bridgeRef.current = null;
       if (aiTimerRef.current) clearTimeout(aiTimerRef.current);
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (confirmDiffTimerRef.current) clearTimeout(confirmDiffTimerRef.current);
     };
   }, [showToast]);
 
@@ -423,6 +427,11 @@ export function OthelloApp() {
         clearTimeout(aiTimerRef.current);
         aiTimerRef.current = null;
       }
+      if (confirmDiffTimerRef.current) {
+        clearTimeout(confirmDiffTimerRef.current);
+        confirmDiffTimerRef.current = null;
+      }
+      setConfirmDifficultyChange(false);
       const nextBoard =
         nextMode === "daily" ? generateDailyBoard(activeDateKey).board : createInitialBoard();
       const nextHumanDisc: Disc =
@@ -518,7 +527,7 @@ export function OthelloApp() {
       setDateKey((prev) => {
         if (prev !== latest) {
           if (mode === "daily") {
-            startMatch("daily", "hard", latest);
+            startMatch("daily", "master", latest);
             showToast(`New Daily Board for ${formatReadableDate(latest)}!`, 2800);
           }
           return latest;
@@ -575,7 +584,7 @@ export function OthelloApp() {
         aiDiscs: cpuDiscs,
         corners: playerCorners,
         maxFlip: maxPlayerFlip,
-        difficulty: mode === "daily" ? "hard" : difficulty,
+        difficulty: mode === "daily" ? "master" : difficulty,
         mode,
       }),
     [playerDiscs, cpuDiscs, playerCorners, maxPlayerFlip, difficulty, mode],
@@ -621,7 +630,7 @@ export function OthelloApp() {
         aiDiscs: finalAiDiscs,
         corners: finalCorners,
         maxFlip: finalMaxFlip,
-        difficulty: params.activeMode === "daily" ? "hard" : params.activeDiff,
+        difficulty: params.activeMode === "daily" ? "master" : params.activeDiff,
         mode: params.activeMode,
       });
 
@@ -642,7 +651,7 @@ export function OthelloApp() {
             score: finalScore,
             playerDiscs: finalPlayerDiscs,
             aiDiscs: finalAiDiscs,
-            difficulty: params.activeMode === "daily" ? "hard" : params.activeDiff,
+            difficulty: params.activeMode === "daily" ? "master" : params.activeDiff,
             corners: finalCorners,
             maxFlip: finalMaxFlip,
             moves: Math.max(1, params.finalHistory.length),
@@ -704,14 +713,15 @@ export function OthelloApp() {
           aiDiscs: finalAiDiscs,
           corners: finalCorners,
           maxFlip: finalMaxFlip,
-          difficulty: mode === "daily" ? "hard" : difficulty,
+          difficulty: mode === "daily" ? "master" : difficulty,
           mode,
         });
 
         setMeta((prev) => {
+          const wasGmUnlocked = isGrandmasterUnlocked(prev);
           const updated = recordMatchIntoMeta(prev, {
             won,
-            difficulty: mode === "daily" ? "hard" : difficulty,
+            difficulty: mode === "daily" ? "master" : difficulty,
             isDaily: mode === "daily",
             dateKey,
             corners: finalCorners,
@@ -720,6 +730,9 @@ export function OthelloApp() {
           });
           saveMetaProgress(updated);
           setNextMilestone(getClosestNextMilestone(prev, updated));
+          if (!wasGmUnlocked && isGrandmasterUnlocked(updated)) {
+            showToast("Grandmaster difficulty unlocked!", 3200);
+          }
           return updated;
         });
 
@@ -763,6 +776,7 @@ export function OthelloApp() {
       meta.muted,
       mode,
       profile.signedIn,
+      showToast,
       submitScoreToServer,
     ],
   );
@@ -872,8 +886,8 @@ export function OthelloApp() {
   useEffect(() => {
     if (!aiThinking) return;
 
-    const effectiveDifficulty: Difficulty = mode === "daily" ? "hard" : difficulty;
-    const delayMs = effectiveDifficulty === "extreme" ? 360 : 300;
+    const effectiveDifficulty: Difficulty = mode === "daily" ? "master" : difficulty;
+    const delayMs = effectiveDifficulty === "grandmaster" ? 360 : 300;
 
     aiTimerRef.current = setTimeout(() => {
       const seed =
@@ -960,6 +974,14 @@ export function OthelloApp() {
       }
       if (mode !== "local2p" && turn !== humanDisc) return;
 
+      if (confirmDifficultyChange) {
+        setConfirmDifficultyChange(false);
+        if (confirmDiffTimerRef.current) {
+          clearTimeout(confirmDiffTimerRef.current);
+          confirmDiffTimerRef.current = null;
+        }
+      }
+
       // Save undo snapshot before human move
       setUndoStack((prev) => [
         ...prev.slice(-15),
@@ -967,7 +989,19 @@ export function OthelloApp() {
       ]);
       commitMove(index, turn, board, history);
     },
-    [aiThinking, board, commitMove, gameOver, handleOnlineMove, history, humanDisc, lastMoveIndex, mode, turn],
+    [
+      aiThinking,
+      board,
+      commitMove,
+      confirmDifficultyChange,
+      gameOver,
+      handleOnlineMove,
+      history,
+      humanDisc,
+      lastMoveIndex,
+      mode,
+      turn,
+    ],
   );
 
   const handleUndo = useCallback(() => {
@@ -988,7 +1022,7 @@ export function OthelloApp() {
 
   const handleHint = useCallback(() => {
     if (gameOver || aiThinking || legalMoves.length === 0) return;
-    const best = chooseAiMove(board, turn, "hard");
+    const best = chooseAiMove(board, turn, "master");
     if (best) {
       setHintIndex(best.index);
       const isCorner = (CORNERS as readonly number[]).includes(best.index);
@@ -1082,6 +1116,55 @@ export function OthelloApp() {
     },
     [board, dateKey, difficulty, guest, history, matchDurationSec, mode, submitScoreToServer],
   );
+
+  const grandmasterUnlocked = isGrandmasterUnlocked(meta);
+  const availableDifficulties: readonly Difficulty[] = grandmasterUnlocked
+    ? DIFFICULTIES
+    : (["casual", "tactician", "master"] as const);
+  const currentDiffIndex = Math.max(0, availableDifficulties.indexOf(difficulty));
+  const nextDifficulty: Difficulty =
+    availableDifficulties[(currentDiffIndex + 1) % availableDifficulties.length];
+  const hasHumanMoved = history.some((m) => m.player === humanDisc);
+
+  const handleCycleDifficulty = useCallback(() => {
+    const needsConfirm = mode === "classic" && !gameOver && hasHumanMoved;
+    if (needsConfirm && !confirmDifficultyChange) {
+      setConfirmDifficultyChange(true);
+      triggerHaptic(8);
+      if (confirmDiffTimerRef.current) clearTimeout(confirmDiffTimerRef.current);
+      confirmDiffTimerRef.current = setTimeout(() => {
+        setConfirmDifficultyChange(false);
+        confirmDiffTimerRef.current = null;
+      }, 3200);
+      showToast(
+        `Tap again to switch to ${DIFFICULTY_LABELS[nextDifficulty]} (starts new match)`,
+        2600,
+      );
+      return;
+    }
+
+    if (confirmDiffTimerRef.current) {
+      clearTimeout(confirmDiffTimerRef.current);
+      confirmDiffTimerRef.current = null;
+    }
+    setConfirmDifficultyChange(false);
+    triggerHaptic(10);
+    startMatch("classic", nextDifficulty, dateKey);
+    if (!grandmasterUnlocked && difficulty === "master" && nextDifficulty === "casual") {
+      showToast("Casual CPU — beat Master to unlock Grandmaster!", 2800);
+    }
+  }, [
+    confirmDifficultyChange,
+    dateKey,
+    difficulty,
+    gameOver,
+    grandmasterUnlocked,
+    hasHumanMoved,
+    mode,
+    nextDifficulty,
+    showToast,
+    startMatch,
+  ]);
 
   const canInteract =
     mode === "online"
@@ -1419,28 +1502,72 @@ export function OthelloApp() {
           ))}
         </div>
 
-        {/* CPU Difficulty Selector (Easy / Medium / Hard / Extreme) */}
+        {/* Single Guarded CPU Difficulty Cycle Button (Casual -> Tactician -> Master -> Grandmaster -> Casual) */}
         {mode === "classic" && (
-          <div
-            role="group"
-            aria-label="CPU difficulty"
-            className="grid grid-cols-4 gap-1 rounded-2xl border border-amber-300/15 bg-black/30 p-1"
+          <button
+            type="button"
+            onClick={handleCycleDifficulty}
+            aria-label={
+              confirmDifficultyChange
+                ? `Confirm changing CPU difficulty to ${DIFFICULTY_LABELS[nextDifficulty]}`
+                : `CPU difficulty ${DIFFICULTY_LABELS[difficulty]}. Press to switch to ${DIFFICULTY_LABELS[nextDifficulty]}.`
+            }
+            className={`flex min-h-[44px] w-full items-center justify-between gap-2 rounded-2xl border px-3.5 py-2 text-xs font-semibold transition-all active:scale-[0.98] ${
+              confirmDifficultyChange
+                ? "border-amber-400/70 bg-amber-400/20 text-amber-100 shadow-lg shadow-amber-950/40 ring-1 ring-amber-300/50"
+                : "border-amber-300/20 bg-black/35 text-amber-100 hover:border-amber-300/35 hover:bg-black/45"
+            }`}
           >
-            {DIFFICULTIES.map((level) => (
-              <button
-                key={level}
-                type="button"
-                onClick={() => startMatch("classic", level, dateKey)}
-                className={`min-h-[40px] rounded-xl text-xs font-semibold transition active:scale-[0.97] ${
-                  difficulty === level
-                    ? "bg-amber-400 text-slate-950 shadow"
-                    : "text-amber-100/70 hover:bg-white/5 hover:text-white"
-                }`}
+            <span className="flex min-w-0 items-center gap-2.5">
+              <span className="text-[11px] font-medium uppercase tracking-wider text-amber-200/65">
+                CPU
+              </span>
+              <span className="truncate text-sm font-bold text-white">
+                {DIFFICULTY_LABELS[difficulty]}
+              </span>
+              <span
+                aria-hidden="true"
+                className="flex items-center gap-1"
+                title={
+                  grandmasterUnlocked
+                    ? "All 4 difficulty tiers unlocked"
+                    : "Beat Master to unlock Grandmaster"
+                }
               >
-                {DIFFICULTY_LABELS[level]}
-              </button>
-            ))}
-          </div>
+                {DIFFICULTIES.map((level, idx) => {
+                  const locked = level === "grandmaster" && !grandmasterUnlocked;
+                  const active = idx <= currentDiffIndex;
+                  return locked ? (
+                    <span
+                      key={level}
+                      className="ml-0.5 text-[10px] leading-none text-amber-200/50"
+                    >
+                      🔒
+                    </span>
+                  ) : (
+                    <span
+                      key={level}
+                      className={`h-1.5 w-1.5 rounded-full transition-colors ${
+                        active ? "bg-amber-400" : "bg-white/20"
+                      }`}
+                    />
+                  );
+                })}
+              </span>
+            </span>
+
+            <span
+              className={`shrink-0 rounded-xl px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                confirmDifficultyChange
+                  ? "bg-amber-400 text-slate-950"
+                  : "bg-white/10 text-amber-200"
+              }`}
+            >
+              {confirmDifficultyChange
+                ? `Confirm → ${DIFFICULTY_LABELS[nextDifficulty]}`
+                : `Next: ${DIFFICULTY_LABELS[nextDifficulty]} ↻`}
+            </span>
+          </button>
         )}
 
         {/* Tactical Action Row */}

@@ -63,7 +63,7 @@ export const BOARD_THEMES: BoardTheme[] = [
     id: "crimson",
     name: "Grandmaster Velvet",
     subtitle: "Deep burgundy felt & gilded discs",
-    unlockHint: "Beat Hard CPU or finish 1 Daily Board",
+    unlockHint: "Beat Master CPU or finish 1 Daily Board",
     boardBg: "bg-[#611d2a]",
     cellBg: "bg-[#732333]",
     cellBorder: "border-[#4a141f]",
@@ -77,14 +77,18 @@ export const BOARD_THEMES: BoardTheme[] = [
 export interface MetaProgress {
   gamesPlayed: number;
   wins: number;
-  hardWins: number;
-  extremeWins: number;
+  masterWins: number;
+  grandmasterWins: number;
   totalCorners: number;
   bestFlipChain: number;
   bestScore: number;
   dailyCompletedDates: string[]; // cumulative, never resets on missed days
   selectedTheme: BoardThemeId;
   muted: boolean;
+}
+
+export function isGrandmasterUnlocked(meta: MetaProgress): boolean {
+  return meta.masterWins >= 1 || meta.grandmasterWins >= 1;
 }
 
 export interface MilestoneStatus {
@@ -109,8 +113,8 @@ export function getDefaultMeta(): MetaProgress {
   return {
     gamesPlayed: 0,
     wins: 0,
-    hardWins: 0,
-    extremeWins: 0,
+    masterWins: 0,
+    grandmasterWins: 0,
     totalCorners: 0,
     bestFlipChain: 0,
     bestScore: 0,
@@ -126,14 +130,14 @@ export function loadMetaProgress(): MetaProgress {
     const raw = window.localStorage.getItem(META_STORAGE_KEY);
     if (!raw) return getDefaultMeta();
     const parsed = JSON.parse(raw) as Partial<MetaProgress> & {
-      tacticianWins?: number;
-      grandmasterWins?: number;
+      hardWins?: number;
+      extremeWins?: number;
     };
     return {
       ...getDefaultMeta(),
       ...parsed,
-      hardWins: parsed.hardWins ?? parsed.tacticianWins ?? 0,
-      extremeWins: parsed.extremeWins ?? parsed.grandmasterWins ?? 0,
+      masterWins: parsed.masterWins ?? parsed.hardWins ?? 0,
+      grandmasterWins: parsed.grandmasterWins ?? parsed.extremeWins ?? 0,
       dailyCompletedDates: Array.isArray(parsed.dailyCompletedDates)
         ? parsed.dailyCompletedDates.filter((d): d is string => typeof d === "string")
         : [],
@@ -209,12 +213,12 @@ export function getMilestones(meta: MetaProgress): MilestoneStatus[] {
       themeId: "midnight",
     },
     {
-      id: "hard-badge",
-      title: "Hard Mode Victor",
-      rewardLabel: "Unlocks Grandmaster Velvet board",
-      current: Math.min(meta.hardWins + meta.extremeWins + meta.dailyCompletedDates.length, 1),
+      id: "master-badge",
+      title: "Master Mode Victor",
+      rewardLabel: "Unlocks Grandmaster difficulty & Velvet board",
+      current: Math.min(meta.masterWins + meta.grandmasterWins, 1),
       target: 1,
-      unlocked: meta.hardWins >= 1 || meta.extremeWins >= 1 || meta.dailyCompletedDates.length >= 1,
+      unlocked: isGrandmasterUnlocked(meta),
       themeId: "crimson",
     },
     {
@@ -234,18 +238,21 @@ export function getMilestones(meta: MetaProgress): MilestoneStatus[] {
       unlocked: meta.bestFlipChain >= 6,
     },
     {
-      id: "extreme-slayer",
-      title: "Beat Extreme CPU",
-      rewardLabel: "Extreme Mastery Crown",
-      current: Math.min(meta.extremeWins, 1),
+      id: "grandmaster-slayer",
+      title: "Beat Grandmaster CPU",
+      rewardLabel: "Grandmaster Mastery Crown",
+      current: Math.min(meta.grandmasterWins, 1),
       target: 1,
-      unlocked: meta.extremeWins >= 1,
+      unlocked: meta.grandmasterWins >= 1,
     },
   ];
 }
 
 export function isThemeUnlocked(themeId: BoardThemeId, meta: MetaProgress): boolean {
   if (themeId === "emerald") return true;
+  if (themeId === "crimson") {
+    return isGrandmasterUnlocked(meta) || meta.dailyCompletedDates.length >= 1;
+  }
   const ms = getMilestones(meta).find((m) => m.themeId === themeId);
   return ms ? ms.unlocked : false;
 }
@@ -291,10 +298,10 @@ export function recordMatchIntoMeta(
     ...prev,
     gamesPlayed: prev.gamesPlayed + 1,
     wins: prev.wins + (result.won ? 1 : 0),
-    hardWins:
-      prev.hardWins + (result.won && result.difficulty === "hard" ? 1 : 0),
-    extremeWins:
-      prev.extremeWins + (result.won && result.difficulty === "extreme" ? 1 : 0),
+    masterWins:
+      prev.masterWins + (result.won && result.difficulty === "master" ? 1 : 0),
+    grandmasterWins:
+      prev.grandmasterWins + (result.won && result.difficulty === "grandmaster" ? 1 : 0),
     totalCorners: prev.totalCorners + result.corners,
     bestFlipChain: Math.max(prev.bestFlipChain, result.maxFlip),
     bestScore: Math.max(prev.bestScore, result.score),

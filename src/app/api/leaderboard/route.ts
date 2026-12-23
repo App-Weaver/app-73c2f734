@@ -5,10 +5,10 @@ import { getLocalDateKey, isValidClientDateKey } from "@/lib/othello/date";
 import { ensureOthelloSchema, sanitizeDisplayName, sanitizeGuestId } from "@/lib/schema";
 
 const ALLOWED_DIFFICULTIES = new Set([
-  "easy",
-  "medium",
-  "hard",
-  "extreme",
+  "casual",
+  "tactician",
+  "master",
+  "grandmaster",
 ]);
 
 export async function GET(req: NextRequest) {
@@ -119,7 +119,7 @@ export async function POST(req: NextRequest) {
   const difficulty =
     typeof body.difficulty === "string" && ALLOWED_DIFFICULTIES.has(body.difficulty)
       ? body.difficulty
-      : "medium";
+      : "tactician";
 
   const playerDiscs = Math.max(0, Math.min(64, Math.floor(Number(body.playerDiscs) || 0)));
   const aiDiscs = Math.max(0, Math.min(64, Math.floor(Number(body.aiDiscs) || 0)));
