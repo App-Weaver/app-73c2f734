@@ -56,8 +56,10 @@ import {
 } from "@/lib/othello/sound";
 import { EndMatchModal } from "./EndMatchModal";
 import { LeaderboardDrawer } from "./LeaderboardDrawer";
+import { OnlineRoomModal } from "./OnlineRoomModal";
 import { OthelloBoard, type BurstEvent } from "./OthelloBoard";
 import { ThemesModal } from "./ThemesModal";
+import type { OnlineRoomState } from "@/lib/othello/room";
 
 interface ProfileState {
   loaded: boolean;
@@ -117,10 +119,32 @@ export function OthelloApp() {
   const [leaderboardOpen, setLeaderboardOpen] = useState(false);
   const [themesOpen, setThemesOpen] = useState(false);
 
+  const [onlineRoom, setOnlineRoom] = useState<OnlineRoomState | null>(null);
+  const [onlineModalOpen, setOnlineModalOpen] = useState(false);
+  const [onlineBusy, setOnlineBusy] = useState(false);
+  const [onlineError, setOnlineError] = useState<string | null>(null);
+  const [onlineSubmittingMove, setOnlineSubmittingMove] = useState(false);
+  const [rematchPending, setRematchPending] = useState(false);
+
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const aiTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bridgeRef = useRef<ReturnType<typeof createHubBridge> | null>(null);
   const streakRef = useRef(0);
+  const lastRoomMoveCountRef = useRef<number>(-1);
+  const lastRoomStatusRef = useRef<string>("");
+  const initialRoomJoinHandledRef = useRef(false);
+
+  const syncRoomUrl = useCallback((code: string | null) => {
+    if (typeof window === "undefined") return;
+    try {
+      const url = new URL(window.location.href);
+      if (code) url.searchParams.set("room", code);
+      else url.searchParams.delete("room");
+      window.history.replaceState({}, "", url.toString());
+    } catch {
+      // Ignore history API restrictions in embedded sandboxes
+    }
+  }, []);
 
   const showToast = useCallback((msg: string, duration = 2000) => {
     setToast(msg);
@@ -128,7 +152,192 @@ export function OthelloApp() {
     toastTimerRef.current = setTimeout(() => setToast(null), duration);
   }, []);
 
-  // Hydrate client-side meta, guest identity, Hub bridge, and profile
+  const applyIncomingOnlineRoom = useCallback(
+    (nextRoom: OnlineRoomState, playRemoteEffects: boolean) => {
+      const prevMoveCount = lastRoomMoveCountRef.current;
+      const prevStatus = lastRoomStatusRef.current;
+      const isNewMove = playRemoteEffects && nextRoom.moveCount > prevMoveCount && prevMoveCount >= 0;
+      const opponentJustJoined =
+        playRemoteEffects && prevStatus === "waiting" && nextRoom.status === "playing";
+      const rematchStarted =
+        playRemoteEffects && prevStatus === "finished" && nextRoom.status === "playing";
+
+      lastRoomMoveCountRef.current = nextRoom.moveCount;
+      lastRoomStatusRef.current = nextRoom.status;
+
+      setOnlineRoom(nextRoom);
+      setBoard(nextRoom.board);
+      setTurn(nextRoom.turn);
+      setLastMoveIndex(nextRoom.lastMoveIndex);
+      setFlippedIndices(isNewMove ? nextRoom.lastFlips : []);
+      setHintIndex(null);
+
+      if (opponentJustJoined) {
+        showToast(`${nextRoom.whiteName || "Opponent"} joined — Black moves first!`, 2400);
+        playPlaceSound(meta.muted, true);
+        triggerHaptic([12, 24, 12]);
+      }
+
+      if (rematchStarted) {
+        setGameOver(false);
+        setShowEndModal(false);
+        setRematchPending(false);
+        setHistory([]);
+        setMoveSeq((s) => s + 1);
+        showToast("Rematch started — colors swapped!", 2200);
+        return;
+      }
+
+      if (isNewMove && nextRoom.lastMoveIndex !== null) {
+        const placedPlayer = nextRoom.board[nextRoom.lastMoveIndex] as Disc;
+        const isCorner = (CORNERS as readonly number[]).includes(nextRoom.lastMoveIndex);
+        playPlaceSound(meta.muted, isCorner);
+        playFlipCascade(meta.muted, nextRoom.lastFlips.length, 0);
+        if (isCorner) {
+          triggerHaptic([16, 28, 22]);
+          setShakeLevel("lg");
+        } else if (nextRoom.lastFlips.length >= 4) {
+          triggerHaptic([12, 20, 14]);
+          setShakeLevel("sm");
+        } else {
+          triggerHaptic(10);
+          setShakeLevel("none");
+        }
+        setBurstEvent({
+          id: Date.now() + Math.random(),
+          originIndex: nextRoom.lastMoveIndex,
+          flippedIndices: nextRoom.lastFlips,
+          isCorner,
+          player: placedPlayer || BLACK,
+        });
+        setMoveSeq((s) => s + 1);
+
+        if (nextRoom.lastPassNotice) {
+          playPassSound(meta.muted);
+          showToast(nextRoom.lastPassNotice, 2200);
+        }
+      }
+
+      if (nextRoom.status === "finished" && prevStatus !== "finished") {
+        setGameOver(true);
+        const c = countDiscs(nextRoom.board);
+        const myDiscs = nextRoom.myColor === WHITE ? c.white : c.black;
+        const oppDiscs = nextRoom.myColor === WHITE ? c.black : c.white;
+        playEndSound(
+          meta.muted,
+          myDiscs > oppDiscs ? "win" : myDiscs === oppDiscs ? "draw" : "loss",
+        );
+        triggerHaptic(myDiscs > oppDiscs ? [20, 40, 20, 40, 35] : [30, 30]);
+        setTimeout(() => setShowEndModal(true), 320);
+      } else if (nextRoom.status !== "finished") {
+        setGameOver(false);
+      }
+    },
+    [meta.muted, showToast],
+  );
+
+  const handleCreateOnlineRoom = useCallback(
+    async (nameOverride?: string) => {
+      const activeGuest = guest.anonId === "guest-init" ? loadGuestIdentity() : guest;
+      if (nameOverride && !profile.signedIn) {
+        const updated = { ...activeGuest, displayName: nameOverride };
+        setGuest(updated);
+        saveGuestIdentity(updated);
+      }
+      setOnlineBusy(true);
+      setOnlineError(null);
+      try {
+        const res = await fetch("/api/rooms", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            guestId: profile.signedIn ? undefined : activeGuest.anonId,
+            displayName: nameOverride || (profile.signedIn ? profile.displayName : activeGuest.displayName),
+          }),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          room?: OnlineRoomState;
+          error?: string;
+        } | null;
+        if (!res.ok || !data?.room) {
+          setOnlineError(data?.error || "Could not create room.");
+          return;
+        }
+        setMode("online");
+        setHistory([]);
+        setUndoStack([]);
+        setShowEndModal(false);
+        setGameOver(false);
+        lastRoomMoveCountRef.current = data.room.moveCount;
+        lastRoomStatusRef.current = data.room.status;
+        applyIncomingOnlineRoom(data.room, false);
+        syncRoomUrl(data.room.code);
+        showToast(`Room ${data.room.code} created — share the link!`, 2400);
+      } catch {
+        setOnlineError("Network error creating room.");
+      } finally {
+        setOnlineBusy(false);
+      }
+    },
+    [applyIncomingOnlineRoom, guest, profile.displayName, profile.signedIn, showToast, syncRoomUrl],
+  );
+
+  const handleJoinOnlineRoom = useCallback(
+    async (code: string, nameOverride?: string) => {
+      const cleaned = code.trim().toUpperCase();
+      if (!cleaned) return;
+      const activeGuest = guest.anonId === "guest-init" ? loadGuestIdentity() : guest;
+      if (nameOverride && !profile.signedIn) {
+        const updated = { ...activeGuest, displayName: nameOverride };
+        setGuest(updated);
+        saveGuestIdentity(updated);
+      }
+      setOnlineBusy(true);
+      setOnlineError(null);
+      try {
+        const res = await fetch(`/api/rooms/${encodeURIComponent(cleaned)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "join",
+            guestId: profile.signedIn ? undefined : activeGuest.anonId,
+            displayName: nameOverride || (profile.signedIn ? profile.displayName : activeGuest.displayName),
+          }),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          room?: OnlineRoomState;
+          error?: string;
+        } | null;
+        if (!res.ok || !data?.room) {
+          setOnlineError(data?.error || "Could not join room.");
+          return;
+        }
+        setMode("online");
+        setHistory([]);
+        setUndoStack([]);
+        setShowEndModal(false);
+        setGameOver(data.room.status === "finished");
+        lastRoomMoveCountRef.current = data.room.moveCount;
+        lastRoomStatusRef.current = data.room.status;
+        applyIncomingOnlineRoom(data.room, false);
+        syncRoomUrl(data.room.code);
+        setOnlineModalOpen(false);
+        showToast(
+          data.room.myColor === WHITE
+            ? `Joined ${data.room.code} as White!`
+            : `Reconnected to room ${data.room.code}`,
+          2200,
+        );
+      } catch {
+        setOnlineError("Network error joining room.");
+      } finally {
+        setOnlineBusy(false);
+      }
+    },
+    [applyIncomingOnlineRoom, guest, profile.displayName, profile.signedIn, showToast, syncRoomUrl],
+  );
+
+  // Hydrate client-side meta, guest identity, Hub bridge, profile, and ?room= deep link
   useEffect(() => {
     const bridge = createHubBridge();
     bridgeRef.current = bridge;
@@ -171,6 +380,17 @@ export function OthelloApp() {
     };
   }, []);
 
+  // Auto-join ?room=CODE invite links once on initial mount
+  useEffect(() => {
+    if (initialRoomJoinHandledRef.current || typeof window === "undefined") return;
+    initialRoomJoinHandledRef.current = true;
+    const roomParam = new URLSearchParams(window.location.search).get("room");
+    if (roomParam && /^[A-Za-z0-9]{4,10}$/.test(roomParam.trim())) {
+      const code = roomParam.trim();
+      void Promise.resolve().then(() => handleJoinOnlineRoom(code));
+    }
+  }, [handleJoinOnlineRoom]);
+
   // Start a new match cleanly (<100ms instant reset)
   const startMatch = useCallback(
     (nextMode: GameMode, nextDiff: Difficulty, activeDateKey: string) => {
@@ -200,9 +420,60 @@ export function OthelloApp() {
       setMatchKey(`m-${Date.now().toString(36)}`);
       streakRef.current = 0;
       setMoveSeq((s) => s + 1);
+      if (nextMode !== "online") {
+        setOnlineRoom(null);
+        setOnlineError(null);
+        lastRoomMoveCountRef.current = -1;
+        lastRoomStatusRef.current = "";
+        syncRoomUrl(null);
+      }
     },
-    [],
+    [syncRoomUrl],
   );
+
+  // Poll active Online room every 1.5s (and immediately on tab focus)
+  useEffect(() => {
+    if (mode !== "online" || !onlineRoom) return;
+    let active = true;
+    const roomCode = onlineRoom.code;
+    const guestParam = guest.anonId;
+
+    const pollRoom = async () => {
+      if (!active || document.visibilityState === "hidden") return;
+      try {
+        const qs = new URLSearchParams();
+        if (guestParam && guestParam !== "guest-init") qs.set("guestId", guestParam);
+        const res = await fetch(
+          `/api/rooms/${encodeURIComponent(roomCode)}?${qs.toString()}`,
+          { cache: "no-store" },
+        );
+        const data = (await res.json().catch(() => null)) as {
+          room?: OnlineRoomState;
+        } | null;
+        if (!active || !res.ok || !data?.room) return;
+        applyIncomingOnlineRoom(data.room, true);
+      } catch {
+        // Silent retry on next poll tick
+      }
+    };
+
+    const interval = setInterval(() => {
+      void pollRoom();
+    }, 1500);
+    const onFocus = () => void pollRoom();
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void pollRoom();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      active = false;
+      clearInterval(interval);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [applyIncomingOnlineRoom, guest.anonId, mode, onlineRoom]);
 
   // Local-midnight rollover detection (load, tab focus, visibilitychange, scheduled timer)
   useEffect(() => {
@@ -272,7 +543,15 @@ export function OthelloApp() {
     [counts.black, counts.white, blackCorners, maxPlayerFlip, difficulty, mode],
   );
 
-  const diagnosis = useMemo(() => diagnoseMatch(board, history, BLACK), [board, history]);
+  const diagnosis = useMemo(
+    () =>
+      diagnoseMatch(
+        board,
+        history,
+        mode === "online" && onlineRoom?.myColor === WHITE ? WHITE : BLACK,
+      ),
+    [board, history, mode, onlineRoom?.myColor],
+  );
 
   const activeDisplayName = profile.signedIn ? profile.displayName : guest.displayName;
 
@@ -527,7 +806,7 @@ export function OthelloApp() {
     [finalizeGame, meta.muted, mode, showToast],
   );
 
-  const aiThinking = !gameOver && mode !== "local2p" && turn === WHITE;
+  const aiThinking = !gameOver && (mode === "classic" || mode === "daily") && turn === WHITE;
 
   // Trigger AI move when it's White's turn in Classic / Daily mode
   useEffect(() => {
@@ -555,9 +834,70 @@ export function OthelloApp() {
     };
   }, [aiThinking, board, commitMove, dateKey, difficulty, history, mode]);
 
+  const handleOnlineMove = useCallback(
+    async (index: number) => {
+      if (!onlineRoom || onlineSubmittingMove) return;
+      if (onlineRoom.status !== "playing" || onlineRoom.turn !== onlineRoom.myColor) return;
+
+      setOnlineSubmittingMove(true);
+      try {
+        const res = await fetch(`/api/rooms/${encodeURIComponent(onlineRoom.code)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "move",
+            index,
+            guestId: profile.signedIn ? undefined : guest.anonId,
+          }),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          room?: OnlineRoomState;
+          error?: string;
+        } | null;
+        if (res.ok && data?.room) {
+          applyIncomingOnlineRoom(data.room, true);
+        } else if (data?.error) {
+          showToast(data.error, 1600);
+        }
+      } catch {
+        showToast("Connection hiccup — try tapping again.", 1600);
+      } finally {
+        setOnlineSubmittingMove(false);
+      }
+    },
+    [applyIncomingOnlineRoom, guest.anonId, onlineRoom, onlineSubmittingMove, profile.signedIn, showToast],
+  );
+
+  const handleRequestRematch = useCallback(async () => {
+    if (!onlineRoom || rematchPending) return;
+    setRematchPending(true);
+    try {
+      const res = await fetch(`/api/rooms/${encodeURIComponent(onlineRoom.code)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "rematch",
+          guestId: profile.signedIn ? undefined : guest.anonId,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        room?: OnlineRoomState;
+      } | null;
+      if (res.ok && data?.room) {
+        applyIncomingOnlineRoom(data.room, true);
+      }
+    } finally {
+      setRematchPending(false);
+    }
+  }, [applyIncomingOnlineRoom, guest.anonId, onlineRoom, profile.signedIn, rematchPending]);
+
   const handleCellSelect = useCallback(
     (index: number) => {
       if (gameOver || aiThinking) return;
+      if (mode === "online") {
+        void handleOnlineMove(index);
+        return;
+      }
       if (mode !== "local2p" && turn !== BLACK) return;
 
       // Save undo snapshot before human move
@@ -567,7 +907,7 @@ export function OthelloApp() {
       ]);
       commitMove(index, turn, board, history);
     },
-    [aiThinking, board, commitMove, gameOver, history, lastMoveIndex, mode, turn],
+    [aiThinking, board, commitMove, gameOver, handleOnlineMove, history, lastMoveIndex, mode, turn],
   );
 
   const handleUndo = useCallback(() => {
@@ -683,7 +1023,16 @@ export function OthelloApp() {
     [board, dateKey, difficulty, guest, history, matchDurationSec, mode, submitScoreToServer],
   );
 
-  const canInteract = !gameOver && !aiThinking && (mode === "local2p" || turn === BLACK);
+  const canInteract =
+    mode === "online"
+      ? Boolean(
+          onlineRoom &&
+            onlineRoom.status === "playing" &&
+            onlineRoom.myColor !== 0 &&
+            onlineRoom.turn === onlineRoom.myColor &&
+            !onlineSubmittingMove,
+        )
+      : !gameOver && !aiThinking && (mode === "local2p" || turn === BLACK);
   const totalDiscs = counts.black + counts.white;
   const blackPct = totalDiscs > 0 ? (counts.black / totalDiscs) * 100 : 50;
 
@@ -739,7 +1088,11 @@ export function OthelloApp() {
                 ? `Daily • ${formatReadableDate(dateKey)}`
                 : mode === "local2p"
                   ? "Pass & Play"
-                  : `vs ${difficulty.charAt(0).toUpperCase() + difficulty.slice(1)}`}
+                  : mode === "online"
+                    ? onlineRoom
+                      ? `Online • Room ${onlineRoom.code}`
+                      : "Online 2-Player"
+                    : `vs ${difficulty.charAt(0).toUpperCase() + difficulty.slice(1)}`}
             </p>
           </div>
         </div>
@@ -805,8 +1158,14 @@ export function OthelloApp() {
                 <span className="font-mono text-lg font-bold leading-none text-white">
                   {counts.black}
                 </span>
-                <span className="text-[11px] font-medium text-emerald-200/80">
-                  {mode === "local2p" ? "Black" : "You"}
+                <span className="max-w-[78px] truncate text-[11px] font-medium text-emerald-200/80">
+                  {mode === "online" && onlineRoom
+                    ? onlineRoom.myColor === BLACK
+                      ? `${onlineRoom.blackName} (You)`
+                      : onlineRoom.blackName
+                    : mode === "local2p"
+                      ? "Black"
+                      : "You"}
                 </span>
               </div>
             </div>
@@ -815,23 +1174,35 @@ export function OthelloApp() {
           {/* Center Status Pill */}
           <div className="flex flex-col items-center">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-300/90">
-              {gameOver
-                ? counts.black > counts.white
-                  ? mode === "local2p"
-                    ? "Black Wins"
-                    : "Victory"
-                  : counts.black === counts.white
-                    ? "Draw"
-                    : mode === "local2p"
-                      ? "White Wins"
-                      : "Defeat"
-                : aiThinking
-                  ? "AI thinking…"
-                  : turn === BLACK
+              {mode === "online" && onlineRoom
+                ? onlineRoom.status === "waiting"
+                  ? "Waiting…"
+                  : onlineRoom.status === "finished"
+                    ? counts.black > counts.white
+                      ? `${onlineRoom.blackName} Wins`
+                      : counts.black === counts.white
+                        ? "Draw"
+                        : `${onlineRoom.whiteName || "White"} Wins`
+                    : onlineRoom.turn === onlineRoom.myColor
+                      ? "Your turn"
+                      : `${onlineRoom.turn === BLACK ? onlineRoom.blackName : onlineRoom.whiteName || "Opponent"}'s turn`
+                : gameOver
+                  ? counts.black > counts.white
                     ? mode === "local2p"
-                      ? "Black's turn"
-                      : "Your turn"
-                    : "White's turn"}
+                      ? "Black Wins"
+                      : "Victory"
+                    : counts.black === counts.white
+                      ? "Draw"
+                      : mode === "local2p"
+                        ? "White Wins"
+                        : "Defeat"
+                  : aiThinking
+                    ? "AI thinking…"
+                    : turn === BLACK
+                      ? mode === "local2p"
+                        ? "Black's turn"
+                        : "Your turn"
+                      : "White's turn"}
             </span>
             {/* 4 Corner Control Pips */}
             <div className="mt-1 flex items-center gap-1" title="Corner control">
@@ -860,8 +1231,16 @@ export function OthelloApp() {
           >
             <div className="text-right">
               <div className="flex items-baseline gap-1.5">
-                <span className="text-[11px] font-medium text-emerald-200/80">
-                  {mode === "local2p" ? "White" : "AI"}
+                <span className="max-w-[78px] truncate text-[11px] font-medium text-emerald-200/80">
+                  {mode === "online" && onlineRoom
+                    ? onlineRoom.whiteName
+                      ? onlineRoom.myColor === WHITE
+                        ? `${onlineRoom.whiteName} (You)`
+                        : onlineRoom.whiteName
+                      : "Waiting…"
+                    : mode === "local2p"
+                      ? "White"
+                      : "AI"}
                 </span>
                 <span className="font-mono text-lg font-bold leading-none text-white">
                   {counts.white}
@@ -880,6 +1259,33 @@ export function OthelloApp() {
           />
         </div>
       </section>
+
+      {/* Online Room Compact Banner */}
+      {mode === "online" && onlineRoom && (
+        <div className="mt-2 flex w-full max-w-[440px] items-center justify-between gap-2 rounded-2xl border border-emerald-400/25 bg-emerald-950/55 px-3 py-2 text-xs">
+          <div className="flex min-w-0 items-center gap-2">
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${
+                onlineRoom.status === "waiting"
+                  ? "animate-pulse bg-amber-400"
+                  : "bg-emerald-400"
+              }`}
+            />
+            <span className="truncate font-medium text-emerald-100">
+              {onlineRoom.status === "waiting"
+                ? `Room ${onlineRoom.code} — Waiting for opponent`
+                : `Room ${onlineRoom.code} • Live`}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setOnlineModalOpen(true)}
+            className="min-h-[36px] shrink-0 rounded-xl bg-emerald-500/20 px-3 text-xs font-semibold text-emerald-200 ring-1 ring-emerald-400/35 transition hover:bg-emerald-500/30 active:scale-95"
+          >
+            {onlineRoom.status === "waiting" ? "Share Link" : "Room"}
+          </button>
+        </div>
+      )}
 
       {/* Centerpiece 8x8 Board + Floating Toast */}
       <div className="relative my-2 flex w-full flex-1 items-center justify-center">
@@ -914,18 +1320,26 @@ export function OthelloApp() {
       <footer className="w-full max-w-[440px] space-y-2 pt-1">
         {/* Mode & Difficulty Row */}
         <div className="flex items-center gap-1.5">
-          <div className="grid flex-1 grid-cols-3 gap-1 rounded-2xl border border-white/10 bg-black/35 p-1">
+          <div className="grid flex-1 grid-cols-4 gap-1 rounded-2xl border border-white/10 bg-black/35 p-1">
             {(
               [
                 { id: "classic", label: "Classic" },
                 { id: "daily", label: "Daily" },
-                { id: "local2p", label: "2P Local" },
+                { id: "local2p", label: "2P" },
+                { id: "online", label: "Online" },
               ] as const
             ).map((item) => (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => startMatch(item.id, difficulty, dateKey)}
+                onClick={() => {
+                  if (item.id === "online") {
+                    setOnlineError(null);
+                    setOnlineModalOpen(true);
+                  } else {
+                    startMatch(item.id, difficulty, dateKey);
+                  }
+                }}
                 className={`min-h-[44px] rounded-xl text-xs font-semibold transition active:scale-[0.97] ${
                   mode === item.id
                     ? "bg-emerald-500 text-slate-950 shadow"
@@ -960,14 +1374,24 @@ export function OthelloApp() {
 
         {/* Tactical Action Row */}
         <div className="grid grid-cols-3 gap-2">
-          <button
-            type="button"
-            onClick={handleUndo}
-            disabled={undoStack.length === 0 || aiThinking}
-            className="min-h-[46px] rounded-2xl border border-white/10 bg-white/5 text-xs font-semibold text-white transition hover:bg-white/10 active:scale-[0.97] disabled:opacity-35"
-          >
-            Undo
-          </button>
+          {mode === "online" ? (
+            <button
+              type="button"
+              onClick={() => setOnlineModalOpen(true)}
+              className="min-h-[46px] rounded-2xl border border-white/10 bg-white/5 text-xs font-semibold text-white transition hover:bg-white/10 active:scale-[0.97]"
+            >
+              Invite
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleUndo}
+              disabled={undoStack.length === 0 || aiThinking}
+              className="min-h-[46px] rounded-2xl border border-white/10 bg-white/5 text-xs font-semibold text-white transition hover:bg-white/10 active:scale-[0.97] disabled:opacity-35"
+            >
+              Undo
+            </button>
+          )}
           <button
             type="button"
             onClick={handleHint}
@@ -981,11 +1405,13 @@ export function OthelloApp() {
             onClick={() =>
               gameOver
                 ? setShowEndModal(true)
-                : startMatch(mode, difficulty, dateKey)
+                : mode === "online"
+                  ? startMatch("classic", difficulty, dateKey)
+                  : startMatch(mode, difficulty, dateKey)
             }
             className="min-h-[46px] rounded-2xl border border-emerald-400/30 bg-emerald-600/25 text-xs font-bold text-emerald-200 transition hover:bg-emerald-600/35 active:scale-[0.97]"
           >
-            {gameOver ? "Summary" : "New Game"}
+            {gameOver ? "Summary" : mode === "online" ? "Leave" : "New Game"}
           </button>
         </div>
       </footer>
@@ -1012,6 +1438,10 @@ export function OthelloApp() {
           shareText={shareText}
           coachSummary={coachSummary}
           matchKey={matchKey}
+          onlineRoom={onlineRoom}
+          rematchPending={rematchPending}
+          onRequestRematch={() => void handleRequestRematch()}
+          onLeaveOnlineRoom={() => startMatch("classic", difficulty, dateKey)}
           onPlayAgain={() => startMatch(mode, difficulty, dateKey)}
           onOpenLeaderboard={() => {
             setShowEndModal(false);
@@ -1036,6 +1466,23 @@ export function OthelloApp() {
           guestId={guest.anonId}
           onUpdateDisplayName={handleUpdateDisplayName}
           onClose={() => setLeaderboardOpen(false)}
+        />
+      )}
+
+      {/* Online 2-Player Room Modal */}
+      {onlineModalOpen && (
+        <OnlineRoomModal
+          room={mode === "online" ? onlineRoom : null}
+          displayName={activeDisplayName}
+          busy={onlineBusy}
+          error={onlineError}
+          onCreateRoom={handleCreateOnlineRoom}
+          onJoinRoom={handleJoinOnlineRoom}
+          onLeaveRoom={() => {
+            setOnlineModalOpen(false);
+            startMatch("classic", difficulty, dateKey);
+          }}
+          onClose={() => setOnlineModalOpen(false)}
         />
       )}
 

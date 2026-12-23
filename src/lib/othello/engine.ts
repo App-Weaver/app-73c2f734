@@ -3,7 +3,7 @@ export type Cell = 0 | Disc;
 export type Board = Cell[]; // length 64, row-major (r * 8 + c)
 
 export type Difficulty = "casual" | "tactician" | "grandmaster";
-export type GameMode = "classic" | "daily" | "local2p";
+export type GameMode = "classic" | "daily" | "local2p" | "online";
 
 export interface LegalMove {
   index: number;

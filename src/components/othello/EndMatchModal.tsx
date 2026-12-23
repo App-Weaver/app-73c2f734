@@ -6,10 +6,12 @@ import {
   WHITE,
   type Board,
   type Difficulty,
+  type Disc,
   type GameMode,
   type MatchDiagnosis,
 } from "@/lib/othello/engine";
 import type { BoardThemeId, MilestoneStatus } from "@/lib/othello/meta";
+import type { OnlineRoomState } from "@/lib/othello/room";
 
 interface EndMatchModalProps {
   mode: GameMode;
@@ -31,6 +33,10 @@ interface EndMatchModalProps {
   shareText: string;
   coachSummary: string;
   matchKey: string;
+  onlineRoom?: OnlineRoomState | null;
+  rematchPending?: boolean;
+  onRequestRematch?: () => void;
+  onLeaveOnlineRoom?: () => void;
   onPlayAgain: () => void;
   onOpenLeaderboard: () => void;
   onEquipTheme: (themeId: BoardThemeId) => void;
@@ -58,6 +64,10 @@ export function EndMatchModal({
   shareText,
   coachSummary,
   matchKey,
+  onlineRoom,
+  rematchPending,
+  onRequestRematch,
+  onLeaveOnlineRoom,
   onPlayAgain,
   onOpenLeaderboard,
   onEquipTheme,
@@ -71,20 +81,43 @@ export function EndMatchModal({
   const [coachError, setCoachError] = useState<string | null>(null);
 
   const isLocal2p = mode === "local2p";
-  const won = blackCount > whiteCount;
-  const draw = blackCount === whiteCount;
+  const isOnline = mode === "online";
+  const isHumanVsHuman = isLocal2p || isOnline;
+  const myColor: Disc =
+    isOnline && onlineRoom && onlineRoom.myColor === WHITE ? WHITE : BLACK;
+  const myDiscs = myColor === BLACK ? blackCount : whiteCount;
+  const oppDiscs = myColor === BLACK ? whiteCount : blackCount;
+  const won = myDiscs > oppDiscs;
+  const draw = myDiscs === oppDiscs;
+
+  const myRematchVoted = Boolean(
+    onlineRoom &&
+      ((onlineRoom.myColor === BLACK && onlineRoom.rematchBlack) ||
+        (onlineRoom.myColor === WHITE && onlineRoom.rematchWhite)),
+  );
+  const oppRematchVoted = Boolean(
+    onlineRoom &&
+      ((onlineRoom.myColor === BLACK && onlineRoom.rematchWhite) ||
+        (onlineRoom.myColor === WHITE && onlineRoom.rematchBlack)),
+  );
 
   const title = isLocal2p
-    ? won
+    ? blackCount > whiteCount
       ? "Black Wins"
       : draw
         ? "Draw Match"
         : "White Wins"
-    : won
-      ? "Victory"
-      : draw
-        ? "Draw"
-        : "Defeat";
+    : isOnline && onlineRoom?.myColor === 0
+      ? blackCount > whiteCount
+        ? `${onlineRoom.blackName} Wins`
+        : draw
+          ? "Draw Match"
+          : `${onlineRoom.whiteName || "White"} Wins`
+      : won
+        ? "Victory"
+        : draw
+          ? "Draw"
+          : "Defeat";
 
   const titleColor = won
     ? "text-emerald-300"
@@ -158,7 +191,9 @@ export function EndMatchModal({
                 ? `Daily Board • ${dateKey}`
                 : mode === "local2p"
                   ? "Pass & Play"
-                  : `vs ${difficulty.charAt(0).toUpperCase() + difficulty.slice(1)} AI`}
+                  : mode === "online"
+                    ? `Online Room • ${onlineRoom?.code ?? ""}`
+                    : `vs ${difficulty.charAt(0).toUpperCase() + difficulty.slice(1)} AI`}
             </p>
             <h2 className={`mt-0.5 text-2xl font-bold tracking-tight ${titleColor}`}>
               {title}
@@ -174,7 +209,7 @@ export function EndMatchModal({
         </div>
 
         {/* Score Strip (AI modes) */}
-        {!isLocal2p && (
+        {!isHumanVsHuman && (
           <div className="mt-3 grid grid-cols-3 gap-2 text-center">
             <div className="rounded-xl bg-white/5 px-2 py-2 ring-1 ring-white/10">
               <div className="text-[11px] text-emerald-100/60">Score</div>
@@ -223,7 +258,7 @@ export function EndMatchModal({
         </div>
 
         {/* Unfinished Momentum — Closest Next Unlock */}
-        {nextMilestone && !isLocal2p && (
+        {nextMilestone && !isHumanVsHuman && (
           <div className="mt-3 rounded-2xl border border-emerald-400/25 bg-emerald-950/50 p-3">
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
@@ -264,7 +299,7 @@ export function EndMatchModal({
         )}
 
         {/* Leaderboard Submit (Guest inline without login, or Auto-saved for Signed-In) */}
-        {!isLocal2p && (
+        {!isHumanVsHuman && (
           <div className="mt-3 rounded-2xl bg-white/5 p-3 ring-1 ring-white/10">
             {scoreSubmitted ? (
               <div className="flex items-center justify-between gap-2 text-xs">
@@ -309,7 +344,7 @@ export function EndMatchModal({
         )}
 
         {/* Optional AI Post-Game Coach (uses runAppAi on server) */}
-        {!isLocal2p && (
+        {!isHumanVsHuman && (
           <div className="mt-3">
             {coachAdvice ? (
               <div className="rounded-2xl border border-amber-300/20 bg-amber-950/25 p-3 text-xs leading-relaxed text-amber-100">
@@ -330,31 +365,70 @@ export function EndMatchModal({
           </div>
         )}
 
-        {/* Primary 1-Tap Instant Retry + Secondary Actions */}
+        {/* Primary 1-Tap Instant Retry / Online Rematch + Secondary Actions */}
         <div className="mt-4 flex flex-col gap-2">
-          <button
-            type="button"
-            onClick={onPlayAgain}
-            className="min-h-[48px] w-full rounded-2xl bg-emerald-500 px-5 text-base font-bold text-slate-950 shadow-lg shadow-emerald-950/50 transition hover:bg-emerald-400 active:scale-[0.98]"
-          >
-            Play Again
-          </button>
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              onClick={() => void handleShare()}
-              className="min-h-[44px] rounded-xl border border-white/15 bg-white/5 px-3 text-xs font-semibold text-white transition hover:bg-white/10 active:scale-[0.98]"
-            >
-              {copied ? "Copied Grid!" : "Share Result"}
-            </button>
-            <button
-              type="button"
-              onClick={onOpenLeaderboard}
-              className="min-h-[44px] rounded-xl border border-white/15 bg-white/5 px-3 text-xs font-semibold text-white transition hover:bg-white/10 active:scale-[0.98]"
-            >
-              Leaderboard
-            </button>
-          </div>
+          {isOnline ? (
+            <>
+              {onlineRoom && onlineRoom.myColor !== 0 && (
+                <button
+                  type="button"
+                  disabled={rematchPending || myRematchVoted}
+                  onClick={onRequestRematch}
+                  className="min-h-[48px] w-full rounded-2xl bg-emerald-500 px-5 text-base font-bold text-slate-950 shadow-lg shadow-emerald-950/50 transition hover:bg-emerald-400 active:scale-[0.98] disabled:opacity-65"
+                >
+                  {myRematchVoted
+                    ? "Waiting for Opponent…"
+                    : oppRematchVoted
+                      ? "Accept Rematch (Swap Colors)"
+                      : rematchPending
+                        ? "Requesting…"
+                        : "Rematch"}
+                </button>
+              )}
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleShare()}
+                  className="min-h-[44px] rounded-xl border border-white/15 bg-white/5 px-3 text-xs font-semibold text-white transition hover:bg-white/10 active:scale-[0.98]"
+                >
+                  {copied ? "Copied Grid!" : "Share Result"}
+                </button>
+                <button
+                  type="button"
+                  onClick={onLeaveOnlineRoom}
+                  className="min-h-[44px] rounded-xl border border-white/15 bg-white/5 px-3 text-xs font-semibold text-rose-200 transition hover:bg-white/10 active:scale-[0.98]"
+                >
+                  Leave Room
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={onPlayAgain}
+                className="min-h-[48px] w-full rounded-2xl bg-emerald-500 px-5 text-base font-bold text-slate-950 shadow-lg shadow-emerald-950/50 transition hover:bg-emerald-400 active:scale-[0.98]"
+              >
+                Play Again
+              </button>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleShare()}
+                  className="min-h-[44px] rounded-xl border border-white/15 bg-white/5 px-3 text-xs font-semibold text-white transition hover:bg-white/10 active:scale-[0.98]"
+                >
+                  {copied ? "Copied Grid!" : "Share Result"}
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenLeaderboard}
+                  className="min-h-[44px] rounded-xl border border-white/15 bg-white/5 px-3 text-xs font-semibold text-white transition hover:bg-white/10 active:scale-[0.98]"
+                >
+                  Leaderboard
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </div>
     </div>

@@ -90,6 +90,32 @@ export async function ensureOthelloSchema(
         PRIMARY KEY (user_id, date_key)
       )
     `;
+
+    await sql`
+      CREATE TABLE IF NOT EXISTS othello_rooms (
+        code TEXT PRIMARY KEY,
+        board TEXT NOT NULL,
+        turn SMALLINT NOT NULL DEFAULT 1,
+        black_player_key TEXT NOT NULL,
+        black_name TEXT NOT NULL,
+        white_player_key TEXT,
+        white_name TEXT,
+        status TEXT NOT NULL DEFAULT 'waiting',
+        last_move_index SMALLINT,
+        last_flips TEXT NOT NULL DEFAULT '',
+        move_count INTEGER NOT NULL DEFAULT 0,
+        last_pass_notice TEXT,
+        rematch_black BOOLEAN NOT NULL DEFAULT FALSE,
+        rematch_white BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `;
+
+    await sql`
+      CREATE INDEX IF NOT EXISTS idx_othello_rooms_updated
+      ON othello_rooms (updated_at DESC)
+    `;
   })().catch((err) => {
     schemaPromise = null;
     throw err;
