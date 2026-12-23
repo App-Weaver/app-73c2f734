@@ -18,6 +18,16 @@ export const metadata: Metadata = {
   title: "Othello — Classic Strategy Board Game",
   description:
     "Play fast, tactile Othello against smart AI tiers, tackle the daily seeded board, and climb the global leaderboard.",
+  appleWebApp: {
+    capable: true,
+    title: "Othello",
+    statusBarStyle: "black-translucent",
+  },
+  icons: {
+    apple: [
+      { url: "/apple-touch-icon.png", sizes: "180x180", type: "image/png" },
+    ],
+  },
 };
 
 export const viewport: Viewport = {
